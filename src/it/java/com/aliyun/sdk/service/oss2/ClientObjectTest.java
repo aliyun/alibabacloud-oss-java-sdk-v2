@@ -8,6 +8,7 @@ import com.aliyun.sdk.service.oss2.exceptions.ServiceException;
 import com.aliyun.sdk.service.oss2.internal.TestUtils;
 import com.aliyun.sdk.service.oss2.models.*;
 import com.aliyun.sdk.service.oss2.progress.ProgressListener;
+import com.aliyun.sdk.service.oss2.transport.AbortableInputStream;
 import com.aliyun.sdk.service.oss2.transport.BinaryData;
 import com.aliyun.sdk.service.oss2.transport.ByteArrayBinaryData;
 import com.aliyun.sdk.service.oss2.utils.IOUtils;
@@ -351,6 +352,94 @@ public class ClientObjectTest extends TestBase {
                 assertThat(e.toString()).containsAnyOf("socket closed", "ConnectionClosedException", "Stream already closed");
             }
         }
+    }
+
+    /**
+     * abort() on a throttled GetObject stream.
+     */
+    @Test
+    public void testGetObject_abortBodyWithTrafficLimit() throws Exception {
+        OSSClient client = getDefaultClient();
+        String objectName = genObjectName() + "traffic-limit";
+        // 100 KB/s
+        int trafficLimit = 100 * 1024 * 8;
+        byte[] content = TestUtils.generateTestData(1024 * 1024);
+
+        PutObjectResult putResult = client.putObject(PutObjectRequest.newBuilder()
+                .bucket(bucketName)
+                .key(objectName)
+                .body(BinaryData.fromBytes(content))
+                .build());
+        Assert.assertNotNull(putResult);
+        Assert.assertEquals(200, putResult.statusCode());
+
+        GetObjectRequest request = GetObjectRequest.newBuilder()
+                .bucket(bucketName)
+                .key(objectName)
+                .trafficLimit(trafficLimit)
+                .build();
+
+        // read the whole throttled body
+        long fullMs;
+        try (GetObjectResult getResult = client.getObject(request)) {
+            Assert.assertEquals(200, getResult.statusCode());
+            long start = System.nanoTime();
+            assertThat(IOUtils.toByteArray(getResult.body())).isEqualTo(content);
+            fullMs = (System.nanoTime() - start) / 1000000L;
+        }
+        assertThat(fullMs).as("the download was not throttled, it took " + fullMs + "ms")
+                .isGreaterThan(3000L);
+
+        // abort half way through
+        long abortMs;
+        try (GetObjectResult getResult = client.getObject(request)) {
+            Assert.assertEquals(200, getResult.statusCode());
+            InputStream body = getResult.body();
+            assertThat(body).isInstanceOf(AbortableInputStream.class);
+            readHead(body, 16 * 1024);
+
+            long start = System.nanoTime();
+            getResult.abort();
+            abortMs = (System.nanoTime() - start) / 1000000L;
+
+            // reading after abort() fails
+            try {
+                body.read();
+                fail("reading the body after abort() should fail");
+            } catch (Exception e) {
+                assertThat(e.toString()).containsAnyOf("Stream already closed", "socket closed", "ConnectionClosedException");
+            }
+        }
+        assertThat(abortMs * 5).as("abort() waited " + abortMs + "ms of a " + fullMs + "ms download")
+                .isLessThan(fullMs);
+
+        // the client is still usable
+        try (GetObjectResult again = client.getObject(GetObjectRequest.newBuilder()
+                .bucket(bucketName)
+                .key(objectName)
+                .build())) {
+            Assert.assertEquals(200, again.statusCode());
+            assertThat(IOUtils.toByteArray(again.body())).isEqualTo(content);
+        }
+
+        // delete object
+        client.deleteObject(DeleteObjectRequest.newBuilder()
+                .bucket(bucketName)
+                .key(objectName)
+                .build());
+    }
+
+    private static void readHead(InputStream body, int size) throws IOException {
+        byte[] buffer = new byte[size];
+        int read = 0;
+        while (read < size) {
+            int once = body.read(buffer, read, size - read);
+            if (once == -1) {
+                break;
+            }
+            read += once;
+        }
+        assertThat(read).isEqualTo(size);
     }
 
     @Test
