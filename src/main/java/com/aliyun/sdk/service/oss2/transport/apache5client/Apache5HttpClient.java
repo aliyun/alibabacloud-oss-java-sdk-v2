@@ -82,13 +82,15 @@ public class Apache5HttpClient implements HttpClient, AutoCloseable {
                 if (determineReturnBytes(httpResponse)) {
                     respBuilder.body(BinaryData.fromBytes(EntityUtils.toByteArray(httpResponse.getEntity())));
                 } else {
-                    // cast to Abortable stream
+                    // cast to Abortable stream, abort() cancels the request
                     final CloseableHttpResponse closeableResponse = httpResponse;
                     respBuilder.body(BinaryData.fromStream(
                             AbortableInputStream.create(
                                     httpResponse.getEntity().getContent(),
-                                    () -> closeQuietly(closeableResponse)
-                            )));
+                                    () -> {
+                                        httpRequest.cancel();
+                                        closeQuietly(closeableResponse);
+                                    })));
                 }
             }
 
