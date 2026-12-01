@@ -1,5 +1,12 @@
 # ChangeLog - Alibaba Cloud OSS SDK For Java V2
 
+## 版本号：0.6.2 日期：2026-12-01
+### 变更内容
+- Feature：Support schemaV2 in CreateTable of table bucket
+- Fix：Encode copier tagging keys and values for multipart copy
+- Fix：Wait for upload and download workers before returning on failure
+- Fix：Cancel the Apache 5 request on abort()
+
 ## 版本号：0.6.1 日期：2026-10-19
 ### 变更内容
 - Feature：Add metadata table api
