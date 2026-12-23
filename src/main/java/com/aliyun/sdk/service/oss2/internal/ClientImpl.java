@@ -344,6 +344,7 @@ public class ClientImpl implements AutoCloseable {
         if (input.opMetadata().containsKey(AttributeKey.RESPONSE_HEADERS_READ)) {
             context.responseHeadersRead = Boolean.TRUE;
         }
+        context.asyncRequestCancel = input.opMetadata().get(AttributeKey.ASYNC_REQUEST_CANCEL);
 
         if (input.opMetadata().containsKey(AttributeKey.RESPONSE_CONSUMER_SUPPLIER)) {
             context.dataConsumerSupplier = input.opMetadata().get(AttributeKey.RESPONSE_CONSUMER_SUPPLIER);

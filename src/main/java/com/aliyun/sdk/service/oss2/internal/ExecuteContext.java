@@ -44,6 +44,7 @@ public class ExecuteContext {
      * It is the streaming mode.
      */
     public Boolean responseHeadersRead;
+    public java.util.concurrent.CompletableFuture<Void> asyncRequestCancel;
 
 
     public ObservableInputStream observableInputStream;

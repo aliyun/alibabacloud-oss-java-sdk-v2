@@ -22,10 +22,20 @@ import java.util.concurrent.atomic.AtomicReference;
 public class CustomAsyncResponseConsumer implements AsyncResponseConsumer<SimpleHttpResponse> {
     private final BinaryDataConsumerSupplier dataConsumerSupplier;
     private final AtomicReference<AsyncEntityConsumer<byte[]>> dataConsumerRef;
+    private AsyncResponseStream streamingBody;
+    private java.util.function.Consumer<HttpResponse> headersReady;
+    private boolean streamingResponse;
+    private Runnable streamingDone;
 
     public CustomAsyncResponseConsumer(final BinaryDataConsumerSupplier dataConsumerSupplier) {
         this.dataConsumerSupplier = dataConsumerSupplier;
         this.dataConsumerRef = new AtomicReference<>();
+    }
+
+    CustomAsyncResponseConsumer(AsyncResponseStream body, java.util.function.Consumer<HttpResponse> headersReady) {
+        this(null);
+        this.streamingBody = body;
+        this.headersReady = headersReady;
     }
 
     private SimpleHttpResponse buildResult(HttpResponse response, byte[] entity, ContentType contentType) {
@@ -56,6 +66,18 @@ public class CustomAsyncResponseConsumer implements AsyncResponseConsumer<Simple
             final HttpResponse response,
             final EntityDetails entityDetails,
             final HttpContext httpContext, final FutureCallback<SimpleHttpResponse> resultCallback) throws HttpException, IOException {
+        if (streamingBody != null && response.getCode() / 100 == 2 && response.getCode() != 203) {
+            streamingResponse = true;
+            streamingDone = () -> {
+                streamingBody.finish();
+                resultCallback.completed(buildResult(response, null, null));
+            };
+            headersReady.accept(response);
+            if (entityDetails == null) {
+                streamEnd(null);
+            }
+            return;
+        }
         if (entityDetails != null) {
             final AsyncEntityConsumer<byte[]> dataConsumer = getEntityConsumer(response.getCode());
             if (dataConsumer == null) {
@@ -97,6 +119,10 @@ public class CustomAsyncResponseConsumer implements AsyncResponseConsumer<Simple
 
     @Override
     public final void updateCapacity(final CapacityChannel capacityChannel) throws IOException {
+        if (streamingResponse) {
+            streamingBody.updateCapacity(capacityChannel);
+            return;
+        }
         final AsyncEntityConsumer<byte[]> dataConsumer = dataConsumerRef.get();
         if (dataConsumer != null) {
             dataConsumer.updateCapacity(capacityChannel);
@@ -107,6 +133,10 @@ public class CustomAsyncResponseConsumer implements AsyncResponseConsumer<Simple
 
     @Override
     public final void consume(final ByteBuffer src) throws IOException {
+        if (streamingResponse) {
+            streamingBody.accept(src);
+            return;
+        }
         final AsyncEntityConsumer<byte[]> dataConsumer = dataConsumerRef.get();
         if (dataConsumer != null) {
             dataConsumer.consume(src);
@@ -115,6 +145,14 @@ public class CustomAsyncResponseConsumer implements AsyncResponseConsumer<Simple
 
     @Override
     public final void streamEnd(final List<? extends Header> trailers) throws HttpException, IOException {
+        if (streamingResponse) {
+            Runnable done = streamingDone;
+            streamingDone = null;
+            if (done != null) {
+                done.run();
+            }
+            return;
+        }
         final AsyncEntityConsumer<byte[]> dataConsumer = dataConsumerRef.get();
         if (dataConsumer != null) {
             dataConsumer.streamEnd(trailers);

@@ -1,8 +1,13 @@
-package com.aliyun.sdk.service.oss2.transport;
+ package com.aliyun.sdk.service.oss2.transport;
 
 import java.util.concurrent.CompletableFuture;
 
 public interface HttpClient {
+    /** Whether async requests can deliver headers first with a bounded, closeable response body. */
+    default boolean supportsAsyncResponseHeadersRead() {
+        return false;
+    }
+
     default CompletableFuture<ResponseMessage> sendAsync(RequestMessage request, RequestContext context) {
         throw new UnsupportedOperationException("Not Implemented.");
     }

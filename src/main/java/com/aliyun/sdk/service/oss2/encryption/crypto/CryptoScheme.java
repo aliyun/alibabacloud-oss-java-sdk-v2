@@ -8,6 +8,7 @@ import java.security.Provider;
 public abstract class CryptoScheme {
     public static final int BLOCK_SIZE = 16;
     public static final CryptoScheme AES_CTR = new AesCtr();
+    public static final CryptoScheme AES_GCM = new GcmCryptoScheme();
 
     // Enable bouncy castle provider
     static {
@@ -48,6 +49,9 @@ public abstract class CryptoScheme {
     public static CryptoScheme fromCEKAlgo(String cekAlgo) {
         if (AES_CTR.getContentCipherAlgorithm().equals(cekAlgo)) {
             return AES_CTR;
+        }
+        if (AES_GCM.getContentCipherAlgorithm().equals(cekAlgo)) {
+            return AES_GCM;
         }
         throw new UnsupportedOperationException("Unsupported content encryption scheme: " + cekAlgo);
     }
