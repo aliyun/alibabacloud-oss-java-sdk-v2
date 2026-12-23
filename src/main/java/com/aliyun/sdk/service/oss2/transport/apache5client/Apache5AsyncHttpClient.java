@@ -62,14 +62,21 @@ public class Apache5AsyncHttpClient implements HttpClient, AutoCloseable {
     }
 
     @Override
+    public boolean supportsAsyncResponseHeadersRead() {
+        return true;
+    }
+
+    @Override
     public CompletableFuture<ResponseMessage> sendAsync(RequestMessage request, RequestContext context) {
         CompletableFuture<ResponseMessage> cf = new CompletableFuture<>();
 
         try {
-            // Not support ResponseHeadersRead
-            if (RequestContext.HttpCompletionOption.ResponseHeadersRead.equals(
-                    context.get(RequestContext.Key.HTTP_COMPLETION_OPTION))) {
-                throw new UnsupportedOperationException(this.name() + " does not support ResponseHeadersRead.");
+            boolean streamResponse = RequestContext.HttpCompletionOption.ResponseHeadersRead.equals(
+                    context.get(RequestContext.Key.HTTP_COMPLETION_OPTION));
+            CompletableFuture<Void> cancel = context.get(RequestContext.Key.ASYNC_REQUEST_CANCEL);
+            if (cancel != null && cancel.isDone()) {
+                cf.cancel(false);
+                return cf;
             }
 
             // request
@@ -78,9 +85,22 @@ public class Apache5AsyncHttpClient implements HttpClient, AutoCloseable {
 
             BinaryDataConsumerSupplier dataConsumerSupplier = context.get(RequestContext.Key.RESPONSE_CONSUMER_SUPPLIER);
 
-            this.httpClient.execute(
+            CompletableFuture<Void> abortBody = new CompletableFuture<>();
+            AsyncResponseStream stream = streamResponse ? new AsyncResponseStream(() -> abortBody.complete(null)) : null;
+            CustomAsyncResponseConsumer consumer = stream == null
+                    ? new CustomAsyncResponseConsumer(dataConsumerSupplier)
+                    : new CustomAsyncResponseConsumer(stream, response -> {
+                        Map<String, String> headers = fromHttpHeaders(response.getHeaders());
+                        ResponseMessage message = ResponseMessage.newBuilder().request(request)
+                                .statusCode(response.getCode()).headers(headers)
+                                .body(BinaryData.fromStream(stream)).build();
+                        if (!cf.complete(message)) {
+                            stream.close();
+                        }
+                    });
+            java.util.concurrent.Future<?> exchange = this.httpClient.execute(
                     requestProducer,
-                    new CustomAsyncResponseConsumer(dataConsumerSupplier),
+                    consumer,
                     null,
                     httpContext
                     , new FutureCallback<SimpleHttpResponse>() {
@@ -101,14 +121,26 @@ public class Apache5AsyncHttpClient implements HttpClient, AutoCloseable {
 
                         @Override
                         public void failed(final Exception ex) {
+                            if (stream != null) {
+                                stream.fail(ex);
+                            }
                             cf.completeExceptionally(ex);
                         }
 
                         @Override
                         public void cancelled() {
-                            cf.cancel(true);
+                            if (stream != null) {
+                                stream.fail(new java.util.concurrent.CancellationException());
+                            }
+                            cf.cancel(false);
                         }
                     });
+            if (stream != null) {
+                abortBody.thenRun(() -> exchange.cancel(true));
+            }
+            if (cancel != null) {
+                cancel.thenRun(() -> exchange.cancel(true));
+            }
         } catch (Exception e) {
             cf.completeExceptionally(e);
         }

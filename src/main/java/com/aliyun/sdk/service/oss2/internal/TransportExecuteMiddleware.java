@@ -90,6 +90,9 @@ public class TransportExecuteMiddleware implements ExecuteMiddleware {
 
     private static RequestContext toRequestContextAsync(ExecuteContext context) {
         RequestContext ctx = toRequestContext(context);
+        if (context.asyncRequestCancel != null) {
+            ctx.put(RequestContext.Key.ASYNC_REQUEST_CANCEL, context.asyncRequestCancel);
+        }
         if (context.requestBodyObserver != null && !context.requestBodyObserver.isEmpty()) {
             List<ObservableByteChannel>  channels = new ArrayList<>();
             for (StreamObserver observer : context.requestBodyObserver) {
@@ -124,6 +127,12 @@ public class TransportExecuteMiddleware implements ExecuteMiddleware {
      */
     @Override
     public CompletableFuture<ResponseMessage> executeAsync(RequestMessage request, ExecuteContext context) {
+        if (Boolean.TRUE.equals(context.responseHeadersRead) && !httpClient.supportsAsyncResponseHeadersRead()) {
+            CompletableFuture<ResponseMessage> result = new CompletableFuture<>();
+            result.completeExceptionally(new UnsupportedOperationException(
+                    "GCM async download requires a streaming async transport"));
+            return result;
+        }
         return httpClient.sendAsync(request, toRequestContextAsync(context))
                 .thenApplyAsync(TransportExecuteMiddleware::processResponse);
     }

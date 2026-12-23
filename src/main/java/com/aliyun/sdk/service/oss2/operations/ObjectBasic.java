@@ -10,6 +10,7 @@ import com.aliyun.sdk.service.oss2.io.StreamObserver;
 import com.aliyun.sdk.service.oss2.models.*;
 import com.aliyun.sdk.service.oss2.progress.ProgressObserver;
 import com.aliyun.sdk.service.oss2.transform.SerdeObjectBasic;
+import com.aliyun.sdk.service.oss2.transport.InputStreamBinaryData;
 import com.aliyun.sdk.service.oss2.transport.ResponseMessage;
 import com.aliyun.sdk.service.oss2.types.FeatureFlagsType;
 import com.aliyun.sdk.service.oss2.utils.MimeUtils;
@@ -85,6 +86,21 @@ public final class ObjectBasic {
 
         OperationInput input = SerdeObjectBasic.fromGetObject(request);
         return impl.executeAsync(input, options).thenApply(SerdeObjectBasic::toGetObject);
+    }
+
+    public static CompletableFuture<GetObjectResult> getObjectStreamAsync(OSSAsyncClient client,
+            GetObjectRequest request, OperationOptions options, CompletableFuture<Void> cancel) {
+        requireNonNull(request.bucket(), "request.bucket is required");
+        requireNonNull(request.key(), "request.key is required");
+        OperationInput input = SerdeObjectBasic.fromGetObject(request);
+        input.opMetadata().put(AttributeKey.RESPONSE_HEADERS_READ, Boolean.TRUE);
+        input.opMetadata().put(AttributeKey.ASYNC_REQUEST_CANCEL, cancel);
+        return client.invokeOperationAsync(input, options).thenApply(output -> {
+            if (!(output.body().orElse(null) instanceof InputStreamBinaryData)) {
+                throw new UnsupportedOperationException("GCM async download requires a streaming async transport");
+            }
+            return SerdeObjectBasic.toGetObject(output);
+        });
     }
 
     public static AppendObjectResult appendObject(ClientImpl impl, AppendObjectRequest request, OperationOptions options) {

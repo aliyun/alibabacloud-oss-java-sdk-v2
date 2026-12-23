@@ -41,8 +41,16 @@ public class CryptoCipher {
         return scheme.createCryptoCipher(secreteKey, cipher.getIV(), this.cipherMode, cipher.getProvider());
     }
 
+    public void updateAAD(byte[] aad) {
+        cipher.updateAAD(aad);
+    }
+
     public byte[] doFinal() throws IllegalBlockSizeException, BadPaddingException {
         return cipher.doFinal();
+    }
+
+    public byte[] doFinal(byte[] input) throws IllegalBlockSizeException, BadPaddingException {
+        return cipher.doFinal(input);
     }
 
     /**
