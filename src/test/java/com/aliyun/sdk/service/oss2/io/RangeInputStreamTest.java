@@ -129,6 +129,42 @@ public class RangeInputStreamTest {
 
     // endregion
 
+    @Test
+    public void testSingleByteReadReconnectsAtCurrentOffset() throws IOException {
+        final byte[] source = {10, 11, (byte) 0xff, 0};
+        final RangeInputStream.RangeGetFunction getter = (offset, count) -> {
+            InputStream body = new ByteArrayInputStream(source, (int) offset, (int) count);
+            if (offset == 1) {
+                body = new FailingInputStream(body, 1);
+            }
+            return new RangeInputStream.RangeGetOutput(body, count, null, "etag-abc");
+        };
+
+        try (RangeInputStream ris = new RangeInputStream(getter, 1, 3, null)) {
+            assertEquals(11, ris.read());
+            assertEquals(255, ris.read());
+            assertEquals(0, ris.read());
+            assertEquals(-1, ris.read());
+            assertEquals(4, ris.getOffset());
+        }
+    }
+
+    @Test
+    public void testRepeatedReadFailureIsReported() throws IOException {
+        final AtomicInteger calls = new AtomicInteger();
+        final RangeInputStream.RangeGetFunction getter = (offset, count) -> {
+            calls.incrementAndGet();
+            final InputStream body = new FailingInputStream(new ByteArrayInputStream(new byte[1]), 0);
+            return new RangeInputStream.RangeGetOutput(body, 1, null, "etag-abc");
+        };
+
+        try (RangeInputStream ris = new RangeInputStream(getter)) {
+            assertThrows(IOException.class, () -> ris.read(new byte[1]));
+            assertEquals(2, calls.get());
+            assertEquals(0, ris.getOffset());
+        }
+    }
+
     // region Test 4: ETag change detection
 
     @Test
