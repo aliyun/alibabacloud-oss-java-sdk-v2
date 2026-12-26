@@ -10,8 +10,8 @@ import java.util.regex.Pattern;
  * An InputStream that reads from an OSS object using HTTP Range requests,
  * with automatic reconnection on network failures.
  * <p>
- * On read errors (IOException), the current stream is closed and a new Range request
- * is issued from the point of disconnection on the next read call, transparently to the caller.
+ * On a body read error, the stream reconnects at the current offset and retries the
+ * read once. If the new request or the retry fails, the IOException is propagated.
  * <p>
  * ETag consistency is enforced: the ETag from the first response is recorded and compared
  * against subsequent reconnection responses. If the ETag changes (object was modified),
@@ -127,26 +127,26 @@ public class RangeInputStream extends InputStream {
             throw new IOException("RangeInputStream is closed");
         }
 
-        // Open stream if needed
-        if (in == null) {
-            openStream();
+        boolean retried = false;
+        while (true) {
+            if (in == null) {
+                openStream();
+            }
+            try {
+                final int n = in.read(b, off, len);
+                if (n > 0) {
+                    offset += n;
+                    httpRangeOffset += n;
+                }
+                return n;
+            } catch (IOException e) {
+                closeCurrentStream();
+                if (retried) {
+                    throw e;
+                }
+                retried = true;
+            }
         }
-
-        // Read from stream; on IOException, close and null out for auto-reconnect
-        int n;
-        try {
-            n = in.read(b, off, len);
-        } catch (IOException e) {
-            closeCurrentStream();
-            // Return 0 to signal "no data yet but not EOF" — next read() will reconnect.
-            return 0;
-        }
-
-        if (n > 0) {
-            offset += n;
-            httpRangeOffset += n;
-        }
-        return n;
     }
 
     private void openStream() throws IOException {
