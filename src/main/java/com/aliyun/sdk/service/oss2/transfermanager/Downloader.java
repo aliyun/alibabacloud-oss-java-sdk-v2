@@ -331,7 +331,7 @@ public class Downloader {
                 long totalWritten = 0;
 
                 while (true) {
-                    int read = ris.read(buf.array(), buf.position(), buf.remaining());
+                    int read = ris.readAtMost(buf.array(), buf.position(), buf.remaining());
                     if (read == -1) {
                         break;
                     }

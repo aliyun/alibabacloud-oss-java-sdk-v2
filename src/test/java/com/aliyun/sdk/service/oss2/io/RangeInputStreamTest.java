@@ -150,18 +150,146 @@ public class RangeInputStreamTest {
     }
 
     @Test
+    public void testReadRecoversAfterMultipleReconnects() throws IOException {
+        final byte[] source = {10, 11, 12, 13};
+        final AtomicInteger calls = new AtomicInteger();
+        final RangeInputStream.RangeGetFunction getter = (offset, count) -> {
+            int call = calls.incrementAndGet();
+            assertEquals(call == 1 ? 1 : 2, offset);
+            assertEquals(call == 1 ? 3 : 2, count);
+            InputStream body = new ByteArrayInputStream(source, (int) offset, (int) count);
+            if (call < 4) {
+                body = new FailingInputStream(body, call == 1 ? 1 : 0);
+            }
+            return new RangeInputStream.RangeGetOutput(body, count, null, "etag-abc");
+        };
+
+        try (RangeInputStream ris = new RangeInputStream(getter, 1, 3, null)) {
+            byte[] buffer = new byte[3];
+            assertEquals(1, ris.read(buffer));
+            assertEquals(2, ris.read(buffer, 1, 2));
+            assertArrayEquals(new byte[]{11, 12, 13}, buffer);
+            assertEquals(-1, ris.read());
+            assertEquals(4, ris.getOffset());
+            assertEquals(4, calls.get());
+        }
+    }
+
+    @Test
     public void testRepeatedReadFailureIsReported() throws IOException {
         final AtomicInteger calls = new AtomicInteger();
         final RangeInputStream.RangeGetFunction getter = (offset, count) -> {
-            calls.incrementAndGet();
+            if (calls.incrementAndGet() > 4) {
+                throw new AssertionError("Unexpected range request after exhausting reconnects");
+            }
             final InputStream body = new FailingInputStream(new ByteArrayInputStream(new byte[1]), 0);
             return new RangeInputStream.RangeGetOutput(body, 1, null, "etag-abc");
         };
 
         try (RangeInputStream ris = new RangeInputStream(getter)) {
             assertThrows(IOException.class, () -> ris.read(new byte[1]));
-            assertEquals(2, calls.get());
+            assertEquals(4, calls.get());
             assertEquals(0, ris.getOffset());
+        }
+    }
+
+    @Test
+    public void testReadUsesConfiguredReconnectLimit() throws IOException {
+        AtomicInteger calls = new AtomicInteger();
+        RangeInputStream.RangeGetFunction getter = (offset, count) -> {
+            if (calls.incrementAndGet() > 7) {
+                throw new AssertionError("Unexpected range request after exhausting reconnects");
+            }
+            InputStream body = new FailingInputStream(new ByteArrayInputStream(new byte[1]), 0);
+            return new RangeInputStream.RangeGetOutput(body, 1, null, "etag-abc");
+        };
+
+        try (RangeInputStream ris = new RangeInputStream(getter)) {
+            assertEquals(3, ris.getMaxAttempts());
+            ris.setMaxAttempts(0);
+            assertEquals(0, ris.getMaxAttempts());
+            assertThrows(IOException.class, ris::read);
+            assertEquals(1, calls.get());
+
+            ris.setMaxAttempts(5);
+            assertEquals(5, ris.getMaxAttempts());
+            IOException failure = assertThrows(IOException.class, ris::read);
+            assertEquals("Simulated network failure", failure.getMessage());
+            assertEquals(7, calls.get());
+        }
+    }
+
+    @Test
+    public void testNegativeReconnectLimitIsRejected() throws IOException {
+        try (RangeInputStream ris = new RangeInputStream((offset, count) -> {
+            throw new AssertionError("Unexpected range request");
+        })) {
+            assertThrows(IllegalArgumentException.class, () -> ris.setMaxAttempts(-1));
+            assertEquals(3, ris.getMaxAttempts());
+        }
+    }
+
+    @Test
+    public void testFailedReconnectRequestIsNotRetried() throws IOException {
+        final AtomicInteger calls = new AtomicInteger();
+        final IOException requestFailure = new IOException("Range GET failed");
+        final RangeInputStream.RangeGetFunction getter = (offset, count) -> {
+            if (calls.incrementAndGet() > 1) {
+                throw requestFailure;
+            }
+            InputStream body = new FailingInputStream(new ByteArrayInputStream(new byte[1]), 0);
+            return new RangeInputStream.RangeGetOutput(body, 1, null, "etag-abc");
+        };
+
+        try (RangeInputStream ris = new RangeInputStream(getter)) {
+            assertSame(requestFailure, assertThrows(IOException.class, ris::read));
+            assertEquals(2, calls.get());
+        }
+    }
+
+    @Test
+    public void testReadAtMostReturnsZeroBeforeReconnecting() throws IOException {
+        final byte[] source = {10, 11, 12, 13};
+        final AtomicInteger calls = new AtomicInteger();
+        final RangeInputStream.RangeGetFunction getter = (offset, count) -> {
+            int call = calls.incrementAndGet();
+            assertEquals(call == 1 ? 1 : 2, offset);
+            assertEquals(call == 1 ? 3 : 2, count);
+            InputStream body = new ByteArrayInputStream(source, (int) offset, (int) count);
+            if (call == 1) {
+                body = new FailingInputStream(body, 1);
+            }
+            return new RangeInputStream.RangeGetOutput(body, count, null, "etag-abc");
+        };
+
+        try (RangeInputStream ris = new RangeInputStream(getter, 1, 3, null)) {
+            byte[] buffer = new byte[3];
+            assertEquals(1, ris.readAtMost(buffer, 0, buffer.length));
+            assertEquals(0, ris.readAtMost(buffer, 1, 2));
+            assertEquals(2, ris.getOffset());
+            assertEquals(1, calls.get());
+            assertEquals(2, ris.readAtMost(buffer, 1, 2));
+            assertArrayEquals(new byte[]{11, 12, 13}, buffer);
+            assertEquals(-1, ris.readAtMost(buffer, 0, buffer.length));
+            assertEquals(2, calls.get());
+        }
+    }
+
+    @Test
+    public void testZeroByteReadDoesNotReconnectAnOpenStream() throws IOException {
+        final AtomicInteger calls = new AtomicInteger();
+        final RangeInputStream.RangeGetFunction getter = (offset, count) -> {
+            calls.incrementAndGet();
+            return new RangeInputStream.RangeGetOutput(
+                    new ByteArrayInputStream(new byte[]{11, 12}), 2, null, "etag-abc");
+        };
+
+        try (RangeInputStream ris = new RangeInputStream(getter)) {
+            assertEquals(11, ris.read());
+            assertEquals(0, ris.read(new byte[0]));
+            assertEquals(1, ris.getOffset());
+            assertEquals(12, ris.read());
+            assertEquals(1, calls.get());
         }
     }
 

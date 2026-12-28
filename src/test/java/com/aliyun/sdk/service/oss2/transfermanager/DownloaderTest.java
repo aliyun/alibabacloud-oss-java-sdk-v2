@@ -643,6 +643,41 @@ public class DownloaderTest {
 
     // endregion
 
+    @Test
+    public void testDownloadRecoversAfterMoreThanThreeBodyReadFailures() throws Exception {
+        byte[] data = createTestData(1024);
+        DownloaderMockHttpClient mock = new DownloaderMockHttpClient() {
+            @Override
+            public ResponseMessage send(RequestMessage request, RequestContext context) {
+                ResponseMessage response = super.send(request, context);
+                if ("GET".equals(request.method()) && getObjectCount.get() <= 4) {
+                    InputStream body = new InputStream() {
+                        @Override
+                        public int read() throws IOException {
+                            throw new IOException("Simulated network failure");
+                        }
+                    };
+                    return response.toBuilder().body(BinaryData.fromStream(body, (long) data.length)).build();
+                }
+                return response;
+            }
+        };
+        mock.sourceData = data;
+        Downloader downloader = new Downloader(createMockClient(mock), DownloaderOptions.newBuilder()
+                .parallelNum(1)
+                .useTempFile(false)
+                .build());
+        GetObjectRequest request = GetObjectRequest.newBuilder().bucket("bucket").key("key").build();
+        Path file = Files.createTempFile("download-reconnect-", ".dat");
+        try {
+            downloader.downloadFile(request, file.toString());
+            assertArrayEquals(data, Files.readAllBytes(file));
+            assertEquals(5, mock.getObjectCount.get());
+        } finally {
+            Files.deleteIfExists(file);
+        }
+    }
+
     // region Error Cases
 
     @Test
