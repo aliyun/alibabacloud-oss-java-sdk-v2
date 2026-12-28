@@ -1,7 +1,13 @@
 package com.aliyun.sdk.service.oss2.utils;
 
 import org.junit.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.UncheckedIOException;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
 
@@ -101,6 +107,55 @@ public class StringUtilsTest {
     @Test
     public void upperCase_EmptyString() {
         assertEquals(StringUtils.upperCase(""), "");
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "abcdef, -4, -1, cde",
+            "abcdef, -10, 2, ab",
+            "abcdef, 4, 20, ef",
+            "abcdef, 4, 2, ''",
+            "abcdef, -10, -8, ''",
+            ", 0, 2, "
+    })
+    void substringNormalizesBounds(String input, int start, int end, String expected) {
+        assertEquals(expected, StringUtils.substring(input, start, end));
+    }
+
+    @Test
+    public void replaceEachUsesOriginalMatchesAndSkipsDisabledEntries() {
+        assertEquals("bluegreen-stay",
+                StringUtils.replaceEach("redblue-stay",
+                        new String[]{"blue", "red", "", null, "stay"},
+                        new String[]{"green", "blue", "bad", "bad", null}));
+        IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                () -> StringUtils.replaceEach("red", new String[]{"red"}, new String[0]));
+        assertTrue(error.getMessage().contains("1 vs 0"));
+    }
+
+    @Test
+    public void decodeUtf8RejectsMalformedInputInsteadOfReplacingIt() {
+        assertEquals("caf\u00e9", StringUtils.fromBytes(new byte[]{'c', 'a', 'f', (byte) 0xc3, (byte) 0xa9},
+                StandardCharsets.UTF_8));
+        UncheckedIOException error = assertThrows(UncheckedIOException.class,
+                () -> StringUtils.fromBytes(new byte[]{(byte) 0xc3}, StandardCharsets.UTF_8));
+        assertTrue(error.getCause() instanceof CharacterCodingException);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", " \t\n", "\u2003"})
+    void rejectsBlankParametersWithTheirName(String input) {
+        IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                () -> StringUtils.paramNotBlank(input, "key"));
+        assertTrue(error.getMessage().contains("key"));
+    }
+
+    @Test
+    public void notBlankDistinguishesMissingValuesFromNonBlankText() {
+        NullPointerException error = assertThrows(NullPointerException.class,
+                () -> StringUtils.paramNotBlank(null, "key"));
+        assertTrue(error.getMessage().contains("key"));
+        StringUtils.paramNotBlank(" key ", "key");
     }
 
     @Test

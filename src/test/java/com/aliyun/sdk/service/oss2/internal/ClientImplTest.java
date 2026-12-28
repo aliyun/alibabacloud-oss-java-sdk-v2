@@ -2,21 +2,37 @@ package com.aliyun.sdk.service.oss2.internal;
 
 import com.aliyun.sdk.service.oss2.ClientConfiguration;
 import com.aliyun.sdk.service.oss2.ClientOptions;
+import com.aliyun.sdk.service.oss2.DefaultBaseClientBuilder;
 import com.aliyun.sdk.service.oss2.Defaults;
 import com.aliyun.sdk.service.oss2.OperationInput;
 import com.aliyun.sdk.service.oss2.credentials.AnonymousCredentialsProvider;
+import com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider;
 import com.aliyun.sdk.service.oss2.retry.NopRetryer;
 import com.aliyun.sdk.service.oss2.retry.StandardRetryer;
+import com.aliyun.sdk.service.oss2.signer.Signer;
 import com.aliyun.sdk.service.oss2.signer.SignerV1;
 import com.aliyun.sdk.service.oss2.signer.SignerV4;
+import com.aliyun.sdk.service.oss2.transport.HttpClient;
+import com.aliyun.sdk.service.oss2.transport.HttpClientOptions;
+import com.aliyun.sdk.service.oss2.transport.RequestContext;
+import com.aliyun.sdk.service.oss2.transport.RequestMessage;
+import com.aliyun.sdk.service.oss2.transport.ResponseMessage;
 import com.aliyun.sdk.service.oss2.types.AddressStyleType;
 import com.aliyun.sdk.service.oss2.types.AuthMethodType;
 import org.junit.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -393,7 +409,81 @@ public class ClientImplTest {
     }
 
     @Test
-    public void configTimeout() {
+    public void transportOverridesResolveWithoutChangingEarlierConfigurations() {
+        ConfigBuilder builder = new ConfigBuilder();
+        ClientConfiguration defaults = builder.build();
+        Duration connect = Duration.ofMillis(1250);
+        Duration readWrite = Duration.ofSeconds(9);
+        ClientConfiguration custom = builder.connectTimeout(connect).readWriteTimeout(readWrite)
+                .insecureSkipVerify(true).enabledRedirect(true)
+                .proxyHost("http://proxy.example.invalid:8080").proxyFromEnvironment(true).build();
+        ClientConfiguration revised = custom.toBuilder().proxyFromEnvironment(false).build();
+
+        HttpClientOptions resolved = builder.toTransportOptions(defaults);
+        assertEquals(Duration.ofSeconds(5), resolved.connectTimeout());
+        assertEquals(Duration.ofSeconds(20), resolved.readWriteTimeout());
+        assertFalse(resolved.insecureSkipVerify());
+        assertFalse(resolved.redirectsEnabled());
+        assertNull(resolved.proxyHost());
+        assertFalse(resolved.proxyFromEnvironment());
+
+        resolved = builder.toTransportOptions(custom);
+        assertEquals(connect, resolved.connectTimeout());
+        assertEquals(readWrite, resolved.readWriteTimeout());
+        assertTrue(resolved.insecureSkipVerify());
+        assertTrue(resolved.redirectsEnabled());
+        assertEquals("http://proxy.example.invalid:8080", resolved.proxyHost());
+        assertTrue(resolved.proxyFromEnvironment());
+        HttpClientOptions updated = builder.toTransportOptions(revised);
+        assertFalse(updated.proxyFromEnvironment());
+        assertEquals(resolved.proxyHost(), updated.proxyHost());
+        assertEquals(readWrite, updated.readWriteTimeout());
+    }
+
+    @Test
+    public void endpointOverridesSurviveBuilderReuse() throws Exception {
+        ConfigBuilder builder = new ConfigBuilder().region("cn-hangzhou")
+                .credentialsProvider(new AnonymousCredentialsProvider()).httpClient(new HttpClient() {})
+                .useAccelerateEndpoint(true).disableSsl(true);
+        ClientConfiguration accelerate = builder.build();
+        ClientConfiguration dualStack = builder.useDualStackEndpoint(true).build();
+        ClientConfiguration explicit = builder.endpoint("https://custom.example.invalid").useCName(true).build();
+        try (ClientImpl first = new ClientImpl(accelerate);
+             ClientImpl second = new ClientImpl(dualStack);
+             ClientImpl third = new ClientImpl(explicit)) {
+            assertEquals("http://oss-accelerate.aliyuncs.com", first.options.endpoint().toString());
+            assertEquals("http://cn-hangzhou.oss.aliyuncs.com", second.options.endpoint().toString());
+            assertEquals("https://custom.example.invalid", third.options.endpoint().toString());
+            assertEquals(AddressStyleType.CName, third.options.addressStyle());
+        }
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {"", "http://invalid host"})
+    void unusableEndpointFailsBeforeSending(String endpoint) throws Exception {
+        ClientConfiguration.Builder builder = ClientConfiguration.newBuilder()
+                .credentialsProvider(new AnonymousCredentialsProvider()).httpClient(new HttpClient() {});
+        if (endpoint != null) {
+            builder.endpoint(endpoint);
+        }
+        try (ClientImpl client = new ClientImpl(builder.build())) {
+            OperationInput input = OperationInput.newBuilder().method("GET").build();
+            IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                    () -> client.execute(input, null));
+            assertEquals("endpoint or region is invalid", error.getMessage());
+        }
+    }
+
+    private static final class ConfigBuilder extends DefaultBaseClientBuilder<ConfigBuilder, ClientConfiguration> {
+        @Override
+        protected ClientConfiguration buildClient() {
+            return cfgBuilder.build();
+        }
+
+        private HttpClientOptions toTransportOptions(ClientConfiguration config) {
+            return toHttpClientOptions(config);
+        }
     }
 
     @Test
@@ -412,8 +502,44 @@ public class ClientImplTest {
     }
 
     @Test
-    public void configProxyHost() {
-        // TODO
+    public void configuredSignerRetryerAndDefaultHeadersTakeEffectOnRequests() throws Exception {
+        ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
+        NopRetryer retryer = new NopRetryer();
+        Signer signer = context -> context.getRequest().headers().put("X-Signed", "custom");
+        Map<String, String> defaults = new HashMap<>();
+        defaults.put("X-Tenant", "configured");
+        defaults.put("X-Mode", "default");
+        defaults.put("Content-Length", "123");
+        defaults.put("X-Empty", "");
+        HttpClient transport = new HttpClient() {
+            @Override
+            public ResponseMessage send(RequestMessage request, RequestContext context) {
+                assertEquals("custom", request.headers().get("X-Signed"));
+                assertEquals("configured", request.headers().get("X-Tenant"));
+                assertEquals("explicit", request.headers().get("X-Mode"));
+                assertFalse(request.headers().containsKey("Content-Length"));
+                assertFalse(request.headers().containsKey("X-Empty"));
+                return ResponseMessage.newBuilder().statusCode(200).build();
+            }
+        };
+        try {
+            ClientConfiguration config = new ConfigBuilder().region("cn-hangzhou")
+                    .credentialsProvider(new StaticCredentialsProvider("test-key", "test-secret"))
+                    .httpClient(transport).signatureVersion("v1").signer(signer)
+                    .retryMaxAttempts(7).retryer(retryer).scheduledExecutorService(executor)
+                    .defaultRequestHeaders(defaults).build();
+            try (ClientImpl client = new ClientImpl(config)) {
+                defaults.put("X-Tenant", "changed after build");
+                assertSame(retryer, client.options.retryer());
+                assertSame(executor, client.innerOptions.getScheduledExecutorService());
+                OperationInput input = OperationInput.newBuilder().method("GET").opName("TestOperation").build();
+                input.headers().put("x-mode", "explicit");
+                assertEquals(200, client.execute(input, null).statusCode());
+            }
+            assertFalse(executor.isShutdown());
+        } finally {
+            executor.shutdownNow();
+        }
     }
 
     @Test

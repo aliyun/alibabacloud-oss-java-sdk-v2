@@ -1,9 +1,13 @@
 package com.aliyun.sdk.service.oss2.transport;
 
 import org.junit.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.net.Proxy;
 import java.net.URI;
+import java.util.Collections;
 import java.util.List;
 
 import static org.junit.Assert.*;
@@ -49,6 +53,32 @@ public class ProxyUtilsTest {
         assertNull(ProxyUtils.parse(null));
         assertNull(ProxyUtils.parse(""));
         assertNull(ProxyUtils.parse("   "));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"http://proxy host:8080", "http://proxy.example.invalid:not-a-port", "https:///path"})
+    void parseRejectsInvalidOrMissingAuthority(String value) {
+        assertNull(ProxyUtils.parse(value));
+    }
+
+    @Test
+    public void parseNormalizesSchemeAndAllowsUsernameWithoutPassword() {
+        ProxyUtils.ProxyInfo info = ProxyUtils.parse("  HTTPS://test%2Duser@proxy.example.invalid  ");
+        assertNotNull(info);
+        assertEquals("https", info.scheme);
+        assertEquals("proxy.example.invalid", info.host);
+        assertEquals(443, info.port);
+        assertEquals("test-user", info.username);
+        assertEquals("", info.password);
+        assertTrue(info.hasCredentials());
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {"/relative/path", "file:///local/path"})
+    void selectorGoesDirectWhenThereIsNoHost(String uri) {
+        assertEquals(Collections.singletonList(Proxy.NO_PROXY),
+                ProxyUtils.environmentProxySelector().select(uri == null ? null : URI.create(uri)));
     }
 
     @Test

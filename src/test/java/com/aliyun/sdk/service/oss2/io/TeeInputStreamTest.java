@@ -3,12 +3,19 @@ package com.aliyun.sdk.service.oss2.io;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.io.BufferedOutputStream;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
  * Tests {@link TeeInputStream}.
@@ -106,6 +113,49 @@ public class TeeInputStreamTest {
         assertEquals(-1, tee1.read(buffer));
         assertEquals("abc", output1.toString(ASCII));
         assertEquals("abc", output2.toString(ASCII));
+    }
+
+    @Test
+    void testReadToBufferedBranchesFlushesAndClosesEveryBranch() throws IOException {
+        byte[] payload = {0, (byte) 0xff, 2, 3};
+        ByteArrayOutputStream first = new ByteArrayOutputStream();
+        ByteArrayOutputStream second = new ByteArrayOutputStream();
+        MultiOutputStream branches = new MultiOutputStream(Arrays.asList(
+                new BufferedOutputStream(first), new BufferedOutputStream(second)));
+
+        try (TeeInputStream tee = new TeeInputStream(new ByteArrayInputStream(payload), branches, true)) {
+            assertEquals(0, tee.read());
+            branches.flush();
+            assertArrayEquals(new byte[]{0}, first.toByteArray());
+            assertArrayEquals(new byte[]{0}, second.toByteArray());
+
+            byte[] buffer = {9, 9, 9, 9, 9};
+            assertEquals(3, tee.read(buffer, 1, 4));
+            assertArrayEquals(new byte[]{9, (byte) 0xff, 2, 3, 9}, buffer);
+            assertEquals(-1, tee.read());
+        }
+
+        assertArrayEquals(payload, first.toByteArray());
+        assertArrayEquals(payload, second.toByteArray());
+    }
+
+    @Test
+    void testReadPropagatesBranchWriteFailure() throws IOException {
+        IOException failure = new IOException("branch write failed");
+        OutputStream broken = new OutputStream() {
+            @Override
+            public void write(int b) throws IOException {
+                throw failure;
+            }
+        };
+        ByteArrayOutputStream first = new ByteArrayOutputStream();
+        byte[] payload = {7};
+        MultiOutputStream branches = new MultiOutputStream(first, broken);
+
+        try (TeeInputStream tee = new TeeInputStream(new ByteArrayInputStream(payload), branches, true)) {
+            assertSame(failure, assertThrows(IOException.class, tee::read));
+        }
+        assertArrayEquals(payload, first.toByteArray());
     }
 
 }
