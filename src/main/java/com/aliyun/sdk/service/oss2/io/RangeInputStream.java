@@ -10,8 +10,9 @@ import java.util.regex.Pattern;
  * An InputStream that reads from an OSS object using HTTP Range requests,
  * with automatic reconnection on network failures.
  * <p>
- * On read errors (IOException), the current stream is closed and a new Range request
- * is issued from the point of disconnection on the next read call, transparently to the caller.
+ * Standard reads reconnect after body read failures up to a configurable limit (default: three).
+ * Errors opening a response propagate. After {@link #readAtMost(byte[], int, int)} returns
+ * {@code 0} on a body read failure, the next read reconnects at the same offset.
  * <p>
  * ETag consistency is enforced: the ETag from the first response is recorded and compared
  * against subsequent reconnection responses. If the ETag changes (object was modified),
@@ -57,10 +58,12 @@ public class RangeInputStream extends InputStream {
         public String etag() { return etag; }
     }
 
+    private static final int DEFAULT_MAX_ATTEMPTS = 3;
     private static final Pattern CONTENT_RANGE_PATTERN =
             Pattern.compile("bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)");
 
     private final RangeGetFunction rangeGet;
+    private int maxAttempts = DEFAULT_MAX_ATTEMPTS;
 
     // Current underlying stream
     private InputStream in;
@@ -127,26 +130,24 @@ public class RangeInputStream extends InputStream {
             throw new IOException("RangeInputStream is closed");
         }
 
-        // Open stream if needed
-        if (in == null) {
-            openStream();
+        for (int attempts = 0; ; attempts++) {
+            if (in == null) {
+                openStream();
+            }
+            try {
+                int n = in.read(b, off, len);
+                if (n > 0) {
+                    offset += n;
+                    httpRangeOffset += n;
+                }
+                return n;
+            } catch (IOException e) {
+                closeCurrentStream();
+                if (attempts >= maxAttempts) {
+                    throw e;
+                }
+            }
         }
-
-        // Read from stream; on IOException, close and null out for auto-reconnect
-        int n;
-        try {
-            n = in.read(b, off, len);
-        } catch (IOException e) {
-            closeCurrentStream();
-            // Return 0 to signal "no data yet but not EOF" — next read() will reconnect.
-            return 0;
-        }
-
-        if (n > 0) {
-            offset += n;
-            httpRangeOffset += n;
-        }
-        return n;
     }
 
     private void openStream() throws IOException {
@@ -229,6 +230,44 @@ public class RangeInputStream extends InputStream {
      */
     public long getTotalSize() {
         return totalSize;
+    }
+
+    /** Returns the reconnect limit per standard read, excluding the first attempt. */
+    public int getMaxAttempts() {
+        return maxAttempts;
+    }
+
+    /** Sets the retry limit per standard read: {@code 3} by default, {@code 0} for none. */
+    public void setMaxAttempts(int maxAttempts) {
+        if (maxAttempts < 0) {
+            throw new IllegalArgumentException("maxAttempts must be non-negative");
+        }
+        this.maxAttempts = maxAttempts;
+    }
+
+    /** Reads once; returns {@code -1} at EOF or {@code 0} on a body read failure. */
+    public int readAtMost(byte[] b, int off, int len) throws IOException {
+        if (closed) {
+            throw new IOException("RangeInputStream is closed");
+        }
+
+        if (in == null) {
+            openStream();
+        }
+
+        int n;
+        try {
+            n = in.read(b, off, len);
+        } catch (IOException e) {
+            closeCurrentStream();
+            return 0;
+        }
+
+        if (n > 0) {
+            offset += n;
+            httpRangeOffset += n;
+        }
+        return n;
     }
 
     /**
