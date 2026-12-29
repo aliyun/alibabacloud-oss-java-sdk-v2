@@ -2,6 +2,8 @@ package com.example.oss;
 
 import com.aliyun.sdk.service.oss2.encryption.ContentEncryptionAlgorithm;
 import com.aliyun.sdk.service.oss2.encryption.EncryptionConfiguration;
+import com.aliyun.sdk.service.oss2.encryption.GcmDownloadResult;
+import com.aliyun.sdk.service.oss2.transport.BinaryDataConsumerSupplier;
 import com.aliyun.sdk.service.oss2.encryption.OSSEncryptionClient;
 import com.aliyun.sdk.service.oss2.encryption.OaepRsaMasterCipher;
 import com.aliyun.sdk.service.oss2.models.GetObjectRequest;
@@ -14,6 +16,7 @@ import org.apache.commons.cli.ParseException;
 
 import java.io.OutputStream;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 
@@ -30,7 +33,7 @@ public class ClientGcmGetObjectAsync implements Example {
             String bufferSize) throws Exception {
 
         Path target = Paths.get(downloadPath).toAbsolutePath();
-        if (Files.exists(target)) {
+        if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
             throw new IllegalArgumentException("Download target already exists: " + target);
         }
         EncryptionConfiguration.Builder encryption = EncryptionConfiguration.newBuilder()
@@ -47,8 +50,6 @@ public class ClientGcmGetObjectAsync implements Example {
                 encryption.setBufferSize(bufferSize == null ? 128L * 1024 * 1024 : Long.parseLong(bufferSize));
                 break;
             case "delayed":
-                // Plaintext is not authenticated until EOF is reached without error.
-                encryption.enableDelayedAuthenticationMode(true);
                 break;
             default:
                 throw new IllegalArgumentException("--download_mode must be default, larger-buffer, or delayed");
@@ -61,11 +62,34 @@ public class ClientGcmGetObjectAsync implements Example {
         Path temporary = Files.createTempFile(target.getParent(), ".oss-gcm-", ".part");
         try {
             try (OSSEncryptionClient client = ClientGcmPutObjectAsync.openClient(endpoint, region, encryption.build());
-                 GetObjectResult result = ClientGcmPutObjectAsync.await(client.getObjectAsync(request));
                  OutputStream output = Files.newOutputStream(temporary)) {
-                IOUtils.copy(result.body(), output, 8192);
+                if ("delayed".equals(mode)) {
+                    BinaryDataConsumerSupplier sink = new BinaryDataConsumerSupplier() {
+                        @Override
+                        public Object get() {
+                            return java.nio.channels.Channels.newChannel(output);
+                        }
+
+                        @Override
+                        public boolean isReplayable() {
+                            return false;
+                        }
+
+                        @Override
+                        public boolean autoRelease() {
+                            return false;
+                        }
+                    };
+                    try (GcmDownloadResult result = ClientGcmPutObjectAsync.await(client.getObjectToSinkAsync(request, sink))) {
+                        result.verify();
+                    }
+                } else {
+                    try (GetObjectResult result = ClientGcmPutObjectAsync.await(client.getObjectAsync(request))) {
+                        IOUtils.copy(result.body(), output, 8192);
+                    }
+                }
             }
-            Files.move(temporary, target);
+            ClientGcmGetObject.publishVerifiedDownload(temporary, target);
         } catch (Exception | Error failure) {
             try {
                 Files.deleteIfExists(temporary);

@@ -2,6 +2,7 @@ package com.aliyun.sdk.service.oss2.encryption.internal;
 
 import com.aliyun.sdk.service.oss2.encryption.CipherData;
 import com.aliyun.sdk.service.oss2.encryption.ContentCipher;
+import com.aliyun.sdk.service.oss2.encryption.VerifiableInputStream;
 import com.aliyun.sdk.service.oss2.encryption.crypto.CryptoCipher;
 import com.aliyun.sdk.service.oss2.encryption.crypto.CryptoScheme;
 import com.aliyun.sdk.service.oss2.encryption.crypto.GcmCryptoScheme;
@@ -13,7 +14,6 @@ import javax.crypto.SecretKey;
 import java.io.IOException;
 import java.io.InputStream;
 import java.security.Provider;
-import java.security.Security;
 import java.util.Arrays;
 import java.util.Map;
 
@@ -54,11 +54,10 @@ public final class GcmContentCipher implements ContentCipher {
 
     public void writeEnvelopeMetadata(Map<String, String> metadata) {
         String algorithm = metadata.get(CryptoHeaders.CRYPTO_CEK_ALG);
-        String format = aad == null ? CryptoHeaders.GCM_TAIL_V1 : CryptoHeaders.GCM_COMMIT_V1;
+        String format = messageId == null ? CryptoHeaders.GCM_TAIL_V1 : CryptoHeaders.GCM_COMMIT_V2;
         metadata.put(CryptoHeaders.CRYPTO_CEK_ALG, algorithm + CryptoHeaders.GCM_FORMAT_SEPARATOR + format);
         if (messageId != null) {
-            metadata.put(CryptoHeaders.CRYPTO_MESSAGE_ID, messageId);
-            metadata.put(CryptoHeaders.CRYPTO_KEY_COMMITMENT, keyCommitment);
+            metadata.put(CryptoHeaders.CRYPTO_IV, messageId + CryptoHeaders.GCM_FORMAT_SEPARATOR + keyCommitment);
         }
     }
 
@@ -106,10 +105,11 @@ public final class GcmContentCipher implements ContentCipher {
     // ==================== Private helpers ====================
 
     private CryptoCipher takeCipher(int expectedMode) {
-        return takeCipher(expectedMode, provider);
+        claim(expectedMode);
+        return newCipher(expectedMode);
     }
 
-    private synchronized CryptoCipher takeCipher(int expectedMode, Provider selectedProvider) {
+    private synchronized void claim(int expectedMode) {
         if (cipherMode != expectedMode) {
             throw new IllegalStateException(
                     "ContentCipher was created for " + (cipherMode == Cipher.ENCRYPT_MODE ? "encryption" : "decryption")
@@ -119,136 +119,31 @@ public final class GcmContentCipher implements ContentCipher {
             throw new IllegalStateException("A GCM cipher can only be used once");
         }
         used = true;
-        CryptoCipher cipher = scheme.createCryptoCipher(cek, iv, cipherMode, selectedProvider);
+    }
+
+    private CryptoCipher newCipher(int mode) {
+        CryptoCipher cipher = scheme.createCryptoCipher(cek, iv, mode, provider);
         if (aad != null) {
             cipher.updateAAD(aad);
         }
         return cipher;
     }
 
-    public InputStream openDelayedDownload(InputStream input, long wireLength, byte[] detachedTag) {
-        // SunJCE may buffer the complete GCM ciphertext on decrypt; BC emits incremental output.
-        Provider streamingProvider = provider == null ? Security.getProvider("BC") : provider;
-        if (streamingProvider == null) {
-            throw new IllegalStateException("Delayed GCM authentication requires a streaming GCM provider");
-        }
-        return new DelayedDownloadStream(input, takeCipher(Cipher.DECRYPT_MODE, streamingProvider), wireLength, detachedTag);
-    }
-
-    private static final class DelayedDownloadStream extends InputStream {
-        private final InputStream input;
-        private final CryptoCipher cipher;
-        private final long wireLength;
-        private final byte[] detachedTag;
-        private final byte[] buffer = new byte[8192];
-        private long remaining;
-        private long produced;
-        private byte[] output;
-        private int offset;
-        private boolean authenticated;
-        private boolean closed;
-
-        private DelayedDownloadStream(InputStream input, CryptoCipher cipher, long wireLength, byte[] detachedTag) {
-            this.input = input;
-            this.cipher = cipher;
-            this.wireLength = wireLength;
-            this.remaining = wireLength;
-            this.detachedTag = detachedTag;
-        }
-
-        @Override
-        public int read() throws IOException {
-            return ready() ? output[offset++] & 0xff : -1;
-        }
-
-        @Override
-        public int read(byte[] target, int start, int count) throws IOException {
-            if (start < 0 || count < 0 || start > target.length - count) {
-                throw new IndexOutOfBoundsException();
-            }
-            if (count == 0) {
-                return 0;
-            }
-            if (!ready()) {
-                return -1;
-            }
-            int size = Math.min(count, output.length - offset);
-            System.arraycopy(output, offset, target, start, size);
-            offset += size;
-            return size;
-        }
-
-        private boolean ready() throws IOException {
-            if (closed) {
-                throw new IOException("GCM download stream is closed");
-            }
-            try {
-                while (output == null || offset == output.length) {
-                    if (authenticated) {
-                        return false;
-                    }
-                    offset = 0;
-                    if (remaining == 0) {
-                        finish();
-                        continue;
-                    }
-                    int count = input.read(buffer, 0, (int) Math.min(buffer.length, remaining));
-                    if (count == 0) {
-                        int next = input.read();
-                        if (next != -1) {
-                            buffer[0] = (byte) next;
-                            count = 1;
-                        } else {
-                            count = -1;
-                        }
-                    }
-                    if (count < 0) {
-                        throw new IOException("GCM response is shorter than its declared Content-Length");
-                    }
-                    remaining -= count;
-                    setOutput(cipher.update(buffer, 0, count));
-                    if (wireLength - remaining - produced > buffer.length) {
-                        throw new IOException("The configured provider does not stream GCM decryption");
-                    }
-                }
-                return true;
-            } catch (IOException | RuntimeException failure) {
-                try (InputStream abandoned = this) {
-                    throw failure;
-                }
-            }
-        }
-
-        private void finish() throws IOException {
-            if (input.read() != -1) {
-                throw new IOException("GCM response exceeds its declared Content-Length");
-            }
-            try {
-                setOutput(detachedTag == null ? cipher.doFinal() : cipher.doFinal(detachedTag));
-            } catch (BadPaddingException | IllegalBlockSizeException e) {
-                throw new IOException("GCM authentication failed", e);
-            }
-            long plaintextLength = wireLength - (detachedTag == null ? GcmCryptoScheme.GCM_TAG_LENGTH : 0);
-            if (produced != plaintextLength) {
-                throw new IOException("Unexpected GCM plaintext length");
-            }
-            authenticated = true;
-        }
-
-        private void setOutput(byte[] value) {
-            output = value;
-            if (value != null) {
-                produced += value.length;
-            }
-        }
-
-        @Override
-        public void close() throws IOException {
-            if (!closed) {
-                closed = true;
-                output = null;
-                input.close();
-            }
+    public VerifiableInputStream openPostDownload(
+            InputStream input, long plaintextLength) {
+        claim(Cipher.DECRYPT_MODE);
+        try {
+            // For a 96-bit IV, GCM's first payload counter is IV || 00 00 00 02.
+            // The GCM message length limit ensures that the low 32 bits never wrap.
+            byte[] initialCounter = Arrays.copyOf(iv, 16);
+            initialCounter[15] = 2;
+            Cipher counter = provider == null ? Cipher.getInstance("AES/CTR/NoPadding")
+                    : Cipher.getInstance("AES/CTR/NoPadding", provider);
+            counter.init(Cipher.DECRYPT_MODE, cek, new javax.crypto.spec.IvParameterSpec(initialCounter));
+            return new PostAuthenticationStream(input, counter, newCipher(Cipher.ENCRYPT_MODE),
+                    plaintextLength);
+        } catch (java.security.GeneralSecurityException e) {
+            throw new IllegalStateException("Unable to initialize GCM post-download authentication", e);
         }
     }
 

@@ -28,7 +28,7 @@ import java.util.Arrays;
 public final class GcmContentCipherBuilder implements ContentCipherBuilder {
 
     private static final String KDF_MAC = "HmacSHA512";
-    private static final String SUITE_LABEL = "OSS/" + CryptoHeaders.GCM_COMMIT_V1;
+    private static final String SUITE_LABEL = "OSS/gcm-commit-v1";
     private static final byte[] SUITE_AAD = SUITE_LABEL.getBytes(StandardCharsets.US_ASCII);
     private static final int MESSAGE_ID_BYTES = 28;
     private static final int COMMITMENT_BYTES = 28;
@@ -94,14 +94,11 @@ public final class GcmContentCipherBuilder implements ContentCipherBuilder {
 
     @Override
     public ContentCipher fromEnvelope(Envelope envelope) {
-        boolean committedEnvelope = CryptoHeaders.GCM_COMMIT_V1.equals(envelope.format());
-        if (committing != committedEnvelope) {
+        String expectedFormat = committing ? CryptoHeaders.GCM_COMMIT_V2 : CryptoHeaders.GCM_TAIL_V1;
+        if (!expectedFormat.equals(envelope.format())) {
             throw new IllegalArgumentException("GCM envelope does not match the configured key commitment mode");
         }
         if (committing) {
-            if (envelope.iv() != null || envelope.authenticationTag() != null) {
-                throw new IllegalArgumentException("Unexpected IV or detached tag in a GCM key commitment envelope");
-            }
             byte[] messageId = decodeCommitmentField(envelope.messageId(), MESSAGE_ID_BYTES, "message ID");
             byte[] expected = decodeCommitmentField(envelope.keyCommitment(), COMMITMENT_BYTES, "value");
             byte[] encryptedKey = Base64Utils.decodeString(envelope.cipherKey());
@@ -110,9 +107,6 @@ public final class GcmContentCipherBuilder implements ContentCipherBuilder {
             }
             return committingCipher(masterCipher.decrypt(encryptedKey), encryptedKey, messageId, expected,
                     Cipher.DECRYPT_MODE);
-        }
-        if (envelope.messageId() != null || envelope.keyCommitment() != null) {
-            throw new IllegalArgumentException("Unexpected GCM key commitment metadata for a non-committing envelope");
         }
 
         // Unwrap CEK and IV via master cipher

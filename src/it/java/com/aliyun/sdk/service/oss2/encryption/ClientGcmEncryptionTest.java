@@ -42,10 +42,19 @@ public class ClientGcmEncryptionTest {
         assumeTrue(present(TestBase.region()) && present(TestBase.accessKeyId()) && present(TestBase.accessKeySecret()),
                 "需要配置 OSS 测试地域和凭据");
 
+        client = encryptionClient(ContentEncryptionAlgorithm.AES_GCM);
+        if (!present(bucket)) {
+            bucket = TestBase.genBucketNamePrefix() + "-gcm";
+            TestBase.createBucket(bucket);
+            createdBucket = true;
+        }
+    }
+
+    private static OSSEncryptionClient encryptionClient(ContentEncryptionAlgorithm algorithm) throws Exception {
         KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
         generator.initialize(2048);
         EncryptionConfiguration encryption = EncryptionConfiguration.newBuilder()
-                .algorithm(ContentEncryptionAlgorithm.AES_GCM)
+                .algorithm(algorithm)
                 .masterCipher(OaepRsaMasterCipher.ofSha256(generator.generateKeyPair(), null))
                 .build();
         OSSClientBuilder builder = OSSClient.newBuilder().region(TestBase.region())
@@ -53,12 +62,7 @@ public class ClientGcmEncryptionTest {
         if (present(TestBase.endpoint())) {
             builder.endpoint(TestBase.endpoint());
         }
-        client = new OSSEncryptionClient(builder.build(), encryption);
-        if (!present(bucket)) {
-            bucket = TestBase.genBucketNamePrefix() + "-gcm";
-            TestBase.createBucket(bucket);
-            createdBucket = true;
-        }
+        return new OSSEncryptionClient(builder.build(), encryption);
     }
 
     @AfterEach
@@ -88,7 +92,7 @@ public class ClientGcmEncryptionTest {
     }
 
     @Test
-    void readsLegacyMetadataTagAndRejectsTamperedTailTag() throws Exception {
+    void rejectsDraftMetadataTagAndTamperedTailTag() throws Exception {
         String key = newKey();
         String copy = newKey();
         byte[] plaintext = data(31);
@@ -97,11 +101,12 @@ public class ClientGcmEncryptionTest {
             HeadObjectResult head = assertTailFormat(key, plaintext.length);
             byte[] wire = read(client.unwrap().getObject(getRequest(key)));
             assertThat(wire).hasSize(plaintext.length + TAG_LENGTH);
-            Map<String, String> legacy = new HashMap<>(head.metadata());
-            legacy.put(CEK_ALGORITHM, "AES/GCM/NoPadding");
-            legacy.put(TAG, Base64.getEncoder().encodeToString(Arrays.copyOfRange(wire, plaintext.length, wire.length)));
-            putRaw(copy, Arrays.copyOf(wire, plaintext.length), legacy);
-            assertPlaintext(copy, plaintext);
+            Map<String, String> draft = new HashMap<>(head.metadata());
+            draft.put(CEK_ALGORITHM, "AES/GCM/NoPadding");
+            draft.put(TAG, Base64.getEncoder().encodeToString(Arrays.copyOfRange(wire, plaintext.length, wire.length)));
+            putRaw(copy, Arrays.copyOf(wire, plaintext.length), draft);
+            assertThatThrownBy(() -> client.getObject(getRequest(copy)))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Unsupported GCM envelope metadata");
 
             wire[wire.length - 1] ^= 1;
             putRaw(copy, wire, head.metadata());
@@ -153,6 +158,82 @@ public class ClientGcmEncryptionTest {
         } finally {
             delete(key);
         }
+    }
+
+    @Test
+    void commitmentStartMetadataRoundTripsAndIsProtectedOnCopy() throws Exception {
+        client.close();
+        client = encryptionClient(ContentEncryptionAlgorithm.AES_GCM_WITH_KEY_COMMITMENT);
+        String source = newKey();
+        String copy = newKey();
+        String startKey = "client-side-encryption-start";
+        try {
+            putEncrypted(source, data(17));
+            String start = assertCommitmentFormat(source, 17);
+            assertPlaintext(source, data(17));
+            client.unwrap().copyObject(CopyObjectRequest.newBuilder().bucket(bucket).key(copy)
+                    .sourceBucket(bucket).sourceKey(source).build());
+            HeadObjectRequest head = HeadObjectRequest.newBuilder().bucket(bucket).key(copy).build();
+            assertThat(client.unwrap().headObject(head).metadata()).containsEntry(startKey, start);
+            String[] fields = start.split(",", -1);
+            try {
+                client.unwrap().copyObject(CopyObjectRequest.newBuilder().bucket(bucket).key(copy)
+                        .sourceBucket(bucket).sourceKey(source).metadataDirective("REPLACE")
+                        .metadata(java.util.Collections.singletonMap(startKey, fields[1] + "," + fields[0])).build());
+            } catch (com.aliyun.sdk.service.oss2.exceptions.OperationException rejected) {
+                assertThat(rejected.getCause()).isInstanceOf(com.aliyun.sdk.service.oss2.exceptions.ServiceException.class);
+                assertThat(((com.aliyun.sdk.service.oss2.exceptions.ServiceException) rejected.getCause()).errorCode())
+                        .isEqualTo("InvalidEncryptionRequest");
+            }
+            assertThat(client.unwrap().headObject(head).metadata()).containsEntry(startKey, start);
+
+            assertPlaintext(copy, data(17));
+
+            int partSize = 100 * 1024;
+            byte[] plaintext = data(partSize + 17);
+            InitiateMultipartUploadResult upload = client.initiateMultipartUpload(InitiateMultipartUploadRequest.newBuilder()
+                    .bucket(bucket).key(source).csePartSize((long) partSize).cseDataSize((long) plaintext.length).build());
+            String id = upload.initiateMultipartUpload().uploadId();
+            boolean completed = false;
+            try {
+                Part first = receipt(1, client.uploadPart(upload.cseContext(), part(source, id, 1, plaintext, 0, partSize)).eTag());
+                Part last = receipt(2, client.uploadPart(upload.cseContext(), part(source, id, 2, plaintext, partSize, 17)).eTag());
+                client.completeMultipartUpload(complete(source, id, first, last));
+                completed = true;
+            } finally {
+                if (!completed) {
+                    client.abortMultipartUpload(AbortMultipartUploadRequest.newBuilder()
+                            .bucket(bucket).key(source).uploadId(id).build());
+                }
+            }
+            assertThat(assertCommitmentFormat(source, plaintext.length)).isNotEqualTo(start);
+            assertPlaintext(source, plaintext);
+        } finally {
+            try {
+                delete(copy);
+            } finally {
+                delete(source);
+            }
+        }
+    }
+
+    private String assertCommitmentFormat(String key, int plaintextLength) throws Exception {
+        HeadObjectResult head = client.unwrap().headObject(HeadObjectRequest.newBuilder().bucket(bucket).key(key).build());
+        assertThat(head.contentLength()).isEqualTo(plaintextLength + TAG_LENGTH);
+        assertThat(head.metadata()).containsEntry(CEK_ALGORITHM, "AES-256-GCM-HKDF-SHA512-COMMIT-KEY,gcm-commit-v2")
+                .doesNotContainKeys(FORMAT, TAG, "client-side-encryption-message-id", "client-side-encryption-key-commitment");
+        String startKey = "client-side-encryption-start";
+        String start = head.metadata().get(startKey);
+        assertThat(start).isNotNull();
+        String[] fields = start.split(",", -1);
+        assertThat(fields).hasSize(2);
+        for (String field : fields) {
+            assertThat(Base64.getDecoder().decode(field)).hasSize(28);
+        }
+        try (GetObjectResult raw = client.unwrap().getObject(getRequest(key))) {
+            assertThat(raw.metadata()).containsEntry(startKey, start);
+        }
+        return start;
     }
 
     private void putEncrypted(String key, byte[] plaintext) {

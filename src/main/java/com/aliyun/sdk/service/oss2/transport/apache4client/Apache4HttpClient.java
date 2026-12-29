@@ -1,5 +1,6 @@
 package com.aliyun.sdk.service.oss2.transport.apache4client;
 
+import com.aliyun.sdk.service.oss2.internal.ExecuteContext;
 import com.aliyun.sdk.service.oss2.transport.*;
 import org.apache.http.Header;
 import org.apache.http.HttpEntity;
@@ -77,7 +78,7 @@ public class Apache4HttpClient implements HttpClient, AutoCloseable {
                     .headers(fromHttpHeaders(httpResponse.getAllHeaders()));
 
             if (httpResponse.getEntity() != null) {
-                if (determineReturnBytes(httpResponse)) {
+                if (determineReturnBytes(httpResponse, context)) {
                     respBuilder.body(BinaryData.fromBytes(EntityUtils.toByteArray(httpResponse.getEntity())));
                 } else {
                     // cast to Abortable stream
@@ -232,11 +233,14 @@ public class Apache4HttpClient implements HttpClient, AutoCloseable {
         return h;
     }
 
-    private static boolean determineReturnBytes(HttpResponse response) {
+    private static boolean determineReturnBytes(HttpResponse response, RequestContext context) {
         // status code
         int statusCode = response.getStatusLine().getStatusCode();
         if (statusCode >= 300 || statusCode == 203) {
             return true;
+        }
+        if (Boolean.TRUE.equals(context.get(ExecuteContext.SKIP_RESPONSE_BODY_PREFETCH_CONTEXT_KEY))) {
+            return false;
         }
 
         // size

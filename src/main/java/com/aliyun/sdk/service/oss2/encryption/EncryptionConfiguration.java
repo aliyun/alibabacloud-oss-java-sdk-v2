@@ -17,14 +17,14 @@ public final class EncryptionConfiguration {
     private final CryptoConfiguration cryptoConfig;
     private final ContentEncryptionAlgorithm algorithm;
     private final long bufferSize;
-    private final boolean delayedAuthenticationMode;
+    private final boolean postDownloadAuthentication;
 
     private EncryptionConfiguration(Builder builder) {
         this.masterCipher = Objects.requireNonNull(builder.masterCipher, "masterCipher must not be null");
         this.cryptoConfig = builder.cryptoConfig;
         this.algorithm = builder.algorithm;
         this.bufferSize = builder.bufferSize;
-        this.delayedAuthenticationMode = builder.delayedAuthenticationMode;
+        this.postDownloadAuthentication = builder.postDownloadAuthentication;
     }
 
     public MasterCipher masterCipher() {
@@ -53,8 +53,9 @@ public final class EncryptionConfiguration {
         return bufferSize;
     }
 
-    public boolean delayedAuthenticationMode() {
-        return delayedAuthenticationMode;
+    /** Returns whether synchronous GCM downloads require explicit post-download verification. */
+    public boolean postDownloadAuthentication() {
+        return postDownloadAuthentication;
     }
 
     public static Builder newBuilder() {
@@ -66,7 +67,13 @@ public final class EncryptionConfiguration {
         private CryptoConfiguration cryptoConfig;
         private ContentEncryptionAlgorithm algorithm = ContentEncryptionAlgorithm.AES_CTR;
         private long bufferSize = DEFAULT_BUFFER_SIZE_BYTES;
-        private boolean delayedAuthenticationMode;
+        private boolean postDownloadAuthentication;
+
+        /** Enables explicit verification after a synchronous GCM download. */
+        public Builder enablePostDownloadAuthentication(boolean enabled) {
+            this.postDownloadAuthentication = enabled;
+            return this;
+        }
 
         public Builder masterCipher(MasterCipher value) {
             this.masterCipher = value;
@@ -102,16 +109,6 @@ public final class EncryptionConfiguration {
                         + MIN_BUFFER_SIZE_BYTES + " and " + MAX_BUFFER_SIZE_BYTES + " bytes");
             }
             this.bufferSize = bytes;
-            return this;
-        }
-
-        /**
-         * Enables streaming GCM downloads that may return plaintext before tag verification.
-         * Read the stream to EOF without error before trusting any bytes. Closing an incomplete
-         * stream does not authenticate it. This mode is off by default and ignores the buffer size.
-         */
-        public Builder enableDelayedAuthenticationMode(boolean enabled) {
-            this.delayedAuthenticationMode = enabled;
             return this;
         }
 

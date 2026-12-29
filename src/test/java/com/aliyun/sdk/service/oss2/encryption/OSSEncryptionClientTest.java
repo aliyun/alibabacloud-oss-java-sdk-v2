@@ -2,23 +2,30 @@ package com.aliyun.sdk.service.oss2.encryption;
 
 import com.aliyun.sdk.service.oss2.OSSAsyncClient;
 import com.aliyun.sdk.service.oss2.OSSClient;
+import com.aliyun.sdk.service.oss2.OSSClientBuilder;
 import com.sun.net.httpserver.HttpServer;
 import java.net.InetSocketAddress;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import com.aliyun.sdk.service.oss2.OperationOptions;
 import com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider;
 import com.aliyun.sdk.service.oss2.encryption.internal.CryptoHeaders;
 import com.aliyun.sdk.service.oss2.exceptions.InconsistentException;
 import com.aliyun.sdk.service.oss2.hash.CRC64;
+import com.aliyun.sdk.service.oss2.internal.TransportExecuteMiddleware.AsyncResponseConsumerTransport;
 import com.aliyun.sdk.service.oss2.models.*;
 import com.aliyun.sdk.service.oss2.transport.BinaryData;
+import com.aliyun.sdk.service.oss2.transport.BinaryDataConsumerSupplier;
 import com.aliyun.sdk.service.oss2.transport.HttpClient;
 import com.aliyun.sdk.service.oss2.transport.RequestContext;
 import com.aliyun.sdk.service.oss2.transport.RequestMessage;
 import com.aliyun.sdk.service.oss2.transport.ResponseMessage;
+import com.aliyun.sdk.service.oss2.transport.apache4client.Apache4HttpClient;
 import com.aliyun.sdk.service.oss2.utils.MapUtils;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -123,11 +130,12 @@ public class OSSEncryptionClientTest {
             putGcmTestObject(client);
             StubOSSClient.StoredObject first = stubClient.getStored("b", "gcm");
             assertThat(first.headers).containsEntry(CryptoHeaders.X_OSS_META_CRYPTO_CEK_ALG,
-                            "AES-256-GCM-HKDF-SHA512-COMMIT-KEY,gcm-commit-v1")
-                    .doesNotContainKeys(CryptoHeaders.X_OSS_META_CRYPTO_IV, CryptoHeaders.X_OSS_META_CRYPTO_FORMAT,
-                            CryptoHeaders.X_OSS_META_CRYPTO_TAG);
-            byte[] messageId = Base64.getDecoder().decode(first.headers.get(CryptoHeaders.X_OSS_META_CRYPTO_MESSAGE_ID));
-            byte[] commitment = Base64.getDecoder().decode(first.headers.get(CryptoHeaders.X_OSS_META_CRYPTO_KEY_COMMITMENT));
+                            "AES-256-GCM-HKDF-SHA512-COMMIT-KEY,gcm-commit-v2")
+                    .doesNotContainKeys(CryptoHeaders.X_OSS_META_CRYPTO_MESSAGE_ID, CryptoHeaders.X_OSS_META_CRYPTO_KEY_COMMITMENT,
+                            CryptoHeaders.X_OSS_META_CRYPTO_FORMAT, CryptoHeaders.X_OSS_META_CRYPTO_TAG);
+            String[] start = commitmentStart(first.headers);
+            byte[] messageId = Base64.getDecoder().decode(start[0]);
+            byte[] commitment = Base64.getDecoder().decode(start[1]);
             byte[] dataKey = master.decrypt(Base64.getDecoder().decode(first.headers.get(CryptoHeaders.X_OSS_META_CRYPTO_KEY)));
             assertThat(messageId).hasSize(28);
             assertThat(commitment).isEqualTo(referenceHkdf(dataKey, messageId, "COMMITKEY", 28));
@@ -141,15 +149,42 @@ public class OSSEncryptionClientTest {
 
             putGcmTestObject(client);
             StubOSSClient.StoredObject second = stubClient.getStored("b", "gcm");
-            assertThat(second.headers.get(CryptoHeaders.X_OSS_META_CRYPTO_MESSAGE_ID))
-                    .isNotEqualTo(first.headers.get(CryptoHeaders.X_OSS_META_CRYPTO_MESSAGE_ID));
+            assertThat(commitmentStart(second.headers)[0]).isNotEqualTo(start[0]);
             assertThat(master.decrypt(Base64.getDecoder().decode(second.headers.get(CryptoHeaders.X_OSS_META_CRYPTO_KEY))))
                     .isNotEqualTo(dataKey);
             try (GetObjectResult result = client.getObject(gcmGetRequest())) {
                 assertThat(readBytes(result.body())).isEqualTo(plaintext);
             }
+            Map<String, String> currentHeaders = new HashMap<>(second.headers);
+            useLegacyCommitmentEnvelope(second.headers, false);
+            assertThatThrownBy(() -> client.getObject(gcmGetRequest()))
+                    .hasMessageContaining("Unsupported GCM envelope metadata");
+            second.headers.clear();
+            second.headers.putAll(currentHeaders);
+            second.headers.put(CryptoHeaders.X_OSS_META_CRYPTO_CEK_ALG, CryptoHeaders.GCM_COMMIT_CEK_ALG + ",gcm-commit-v1");
+            assertThatThrownBy(() -> client.getObject(gcmGetRequest())).hasMessageContaining("Unknown GCM envelope format");
+            second.headers.putAll(currentHeaders);
             second.body[second.body.length - 1] ^= 1;
             assertThatThrownBy(() -> client.getObject(gcmGetRequest())).hasMessageContaining("GCM authentication failed");
+        }
+    }
+
+    private static String[] commitmentStart(Map<String, String> headers) {
+        String start = headers.get(CryptoHeaders.X_OSS_META_CRYPTO_IV);
+        String[] fields = start.split(",", -1);
+        assertThat(fields).hasSize(2);
+        return fields;
+    }
+
+    private static void useLegacyCommitmentEnvelope(Map<String, String> headers, boolean standaloneFormat) {
+        String[] fields = commitmentStart(headers);
+        headers.remove(CryptoHeaders.X_OSS_META_CRYPTO_IV);
+        headers.put(CryptoHeaders.X_OSS_META_CRYPTO_MESSAGE_ID, fields[0]);
+        headers.put(CryptoHeaders.X_OSS_META_CRYPTO_KEY_COMMITMENT, fields[1]);
+        headers.put(CryptoHeaders.X_OSS_META_CRYPTO_CEK_ALG, CryptoHeaders.GCM_COMMIT_CEK_ALG
+                + (standaloneFormat ? "" : ",gcm-commit-v1"));
+        if (standaloneFormat) {
+            headers.put(CryptoHeaders.X_OSS_META_CRYPTO_FORMAT, "gcm-commit-v1");
         }
     }
 
@@ -187,7 +222,7 @@ public class OSSEncryptionClientTest {
         MasterCipher master = testRsaMasterCipher();
         try (OSSEncryptionClient client = new OSSEncryptionClient(stubClient, EncryptionConfiguration.newBuilder()
                 .masterCipher(master).algorithm(ContentEncryptionAlgorithm.AES_GCM_WITH_KEY_COMMITMENT)
-                .enableDelayedAuthenticationMode(delayed).build());
+                .enablePostDownloadAuthentication(delayed).build());
              OSSEncryptionClient legacy = gcmClient(master);
              OSSEncryptionClient ctr = new OSSEncryptionClient(stubClient,
                      EncryptionConfiguration.newBuilder().masterCipher(master).build())) {
@@ -199,23 +234,150 @@ public class OSSEncryptionClientTest {
             String originalKey = headers.put(key, other.get(key));
             assertThatThrownBy(() -> client.getObject(gcmGetRequest())).hasMessageContaining("key commitment validation failed");
             headers.put(key, originalKey);
-            String messageId = CryptoHeaders.X_OSS_META_CRYPTO_MESSAGE_ID;
-            String originalId = headers.put(messageId, other.get(messageId));
+            String start = CryptoHeaders.X_OSS_META_CRYPTO_IV;
+            String[] original = commitmentStart(headers);
+            String[] swapped = commitmentStart(other);
+            headers.put(start, swapped[0] + "," + original[1]);
             assertThatThrownBy(() -> client.getObject(gcmGetRequest())).hasMessageContaining("key commitment validation failed");
-            headers.put(messageId, originalId);
-            String commitment = CryptoHeaders.X_OSS_META_CRYPTO_KEY_COMMITMENT;
-            String originalCommitment = headers.put(commitment, other.get(commitment));
+            headers.put(start, original[0] + "," + swapped[1]);
             assertThatThrownBy(() -> client.getObject(gcmGetRequest())).hasMessageContaining("key commitment validation failed");
-            headers.put(commitment, "?");
+            headers.put(start, original[0] + ",?");
             assertThatThrownBy(() -> client.getObject(gcmGetRequest())).hasMessageContaining("key commitment value");
-            headers.remove(commitment);
-            assertThatThrownBy(() -> client.getObject(gcmGetRequest())).hasMessageContaining("key commitment value");
-            headers.put(commitment, originalCommitment);
+            headers.remove(start);
+            assertThatThrownBy(() -> client.getObject(gcmGetRequest())).hasMessageContaining("key commitment start");
+            headers.put(start, String.join(",", original));
+            headers.put(CryptoHeaders.X_OSS_META_CRYPTO_MESSAGE_ID, original[0]);
+            assertThatThrownBy(() -> client.getObject(gcmGetRequest())).hasMessageContaining("Unsupported GCM envelope metadata");
+            headers.remove(CryptoHeaders.X_OSS_META_CRYPTO_MESSAGE_ID);
             assertThatThrownBy(() -> legacy.getObject(gcmGetRequest())).hasMessageContaining("requires AES-GCM with key commitment");
             assertThatThrownBy(() -> ctr.getObject(gcmGetRequest())).hasMessageContaining("AES-CTR");
             putGcmTestObject(legacy);
             assertThatThrownBy(() -> client.getObject(gcmGetRequest())).hasMessageContaining("key commitment is required");
-            assertThat(closed.get()).isEqualTo(8);
+            assertThat(closed.get()).isEqualTo(9);
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = ContentEncryptionAlgorithm.class, names = {"AES_GCM", "AES_GCM_WITH_KEY_COMMITMENT"})
+    void postDownloadRequiresExplicitAuthentication(ContentEncryptionAlgorithm algorithm, @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory)
+            throws Exception {
+        for (java.security.Provider provider : Arrays.asList(java.security.Security.getProvider("SunJCE"),
+                new org.bouncycastle.jce.provider.BouncyCastleProvider())) {
+            MasterCipher master = testRsaMasterCipher();
+            try (OSSEncryptionClient client = new OSSEncryptionClient(stubClient, EncryptionConfiguration.newBuilder()
+                    .masterCipher(master).algorithm(algorithm).enablePostDownloadAuthentication(true)
+                    .setBufferSize(16).cryptoConfig(new CryptoConfiguration().withContentCryptoProvider(provider)).build())) {
+                for (int length : new int[]{0, 17, 8193}) {
+                    byte[] input = new byte[length];
+                    new Random(length).nextBytes(input);
+                    client.putObject(PutObjectRequest.newBuilder().bucket("b").key("gcm")
+                            .body(BinaryData.fromBytes(input)).build());
+                    StubOSSClient.StoredObject stored = stubClient.getStored("b", "gcm");
+                    java.nio.file.Path target = directory.resolve("verified");
+                    java.nio.file.Files.write(target, new byte[]{42});
+                    try (GetObjectResult result = client.getObject(gcmGetRequest())) {
+                        VerifiableInputStream body = (VerifiableInputStream) result.body();
+                        assertThatThrownBy(body::verify).isInstanceOf(IOException.class).hasMessageContaining("EOF");
+                        GcmDownloads.ensureWrite(body, target);
+                        body.verify();
+                        assertThat(java.nio.file.Files.readAllBytes(target)).isEqualTo(input);
+                    }
+                    stored.body[stored.body.length - 1] ^= 1;
+                    try (GetObjectResult result = client.getObject(gcmGetRequest())) {
+                        VerifiableInputStream body = (VerifiableInputStream) result.body();
+                        assertThat(readBytes(body)).isEqualTo(input);
+                        assertThatThrownBy(body::verify).isInstanceOf(IOException.class).hasMessageContaining("authentication failed");
+                        assertThatThrownBy(body::verify).isInstanceOf(IOException.class).hasMessageContaining("authentication failed");
+                    }
+                    java.nio.file.Files.write(target, new byte[]{42});
+                    try (GetObjectResult result = client.getObject(gcmGetRequest())) {
+                        assertThatThrownBy(() -> GcmDownloads.ensureWrite((VerifiableInputStream) result.body(), target))
+                                .isInstanceOf(IOException.class).hasMessageContaining("authentication failed");
+                        assertThat(java.nio.file.Files.readAllBytes(target)).containsExactly((byte) 42);
+                    }
+                    try (java.util.stream.Stream<java.nio.file.Path> files = java.nio.file.Files.list(directory)) {
+                        assertThat(files.toArray()).containsExactly(target);
+                    }
+                    try (GetObjectResult result = client.getObject(gcmGetRequest())) {
+                        VerifiableInputStream body = (VerifiableInputStream) result.body();
+                        body.close();
+                        assertThatThrownBy(body::verify).isInstanceOf(IOException.class).hasMessageContaining("EOF");
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    void ensureWriteRejectsConsumedStreamsAndCleansUpAfterFailedMove(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
+        java.nio.file.Path target = directory.resolve("existing");
+        java.nio.file.Files.write(target, new byte[]{42});
+        java.nio.file.Path nonEmpty = java.nio.file.Files.createDirectory(directory.resolve("non-empty"));
+        java.nio.file.Path child = nonEmpty.resolve("keep");
+        java.nio.file.Files.write(child, new byte[]{43});
+        try (OSSEncryptionClient client = new OSSEncryptionClient(stubClient, EncryptionConfiguration.newBuilder()
+                .masterCipher(testRsaMasterCipher()).algorithm(ContentEncryptionAlgorithm.AES_GCM)
+                .enablePostDownloadAuthentication(true).build())) {
+            putGcmTestObject(client);
+            for (boolean eof : new boolean[]{false, true}) {
+                try (GetObjectResult result = client.getObject(gcmGetRequest())) {
+                    VerifiableInputStream stream = (VerifiableInputStream) result.body();
+                    if (eof) {
+                        drain(stream);
+                        stream.verify();
+                    } else {
+                        assertThat(stream.read()).isNotEqualTo(-1);
+                    }
+                    assertThatThrownBy(() -> GcmDownloads.ensureWrite(stream, target))
+                            .isInstanceOf(IOException.class).hasMessageContaining("unread download stream");
+                }
+                assertThat(java.nio.file.Files.readAllBytes(target)).containsExactly((byte) 42);
+            }
+            try (GetObjectResult result = client.getObject(gcmGetRequest())) {
+                assertThatThrownBy(() -> GcmDownloads.ensureWrite((VerifiableInputStream) result.body(), nonEmpty))
+                        .isInstanceOf(IOException.class);
+            }
+            assertThat(java.nio.file.Files.readAllBytes(child)).containsExactly((byte) 43);
+            try (java.util.stream.Stream<java.nio.file.Path> files = java.nio.file.Files.list(directory)) {
+                assertThat(files.toArray()).containsExactlyInAnyOrder(target, nonEmpty);
+            }
+        }
+    }
+
+    @Test
+    void postDownloadAbortPropagatesAndPreventsVerification() throws Exception {
+        MasterCipher master = testRsaMasterCipher();
+        try (OSSEncryptionClient writer = gcmClient(master)) {
+            putGcmTestObject(writer);
+        }
+        AtomicInteger aborts = new AtomicInteger();
+        OSSClient transport = new StubOSSClient() {
+            @Override
+            public GetObjectResult getObject(GetObjectRequest request, OperationOptions options) {
+                GetObjectResult raw = stubClient.getObject(request, options);
+                return raw.toBuilder().innerBody(com.aliyun.sdk.service.oss2.transport.AbortableInputStream
+                        .create(raw.body(), aborts::incrementAndGet)).build();
+            }
+        };
+        try (OSSEncryptionClient reader = new OSSEncryptionClient(transport, EncryptionConfiguration.newBuilder()
+                .masterCipher(master).algorithm(ContentEncryptionAlgorithm.AES_GCM)
+                .enablePostDownloadAuthentication(true).build())) {
+            for (boolean eof : new boolean[]{false, true}) {
+                try (GetObjectResult result = reader.getObject(gcmGetRequest())) {
+                    VerifiableInputStream stream = (VerifiableInputStream) result.body();
+                    if (eof) {
+                        drain(stream);
+                    } else {
+                        assertThat(stream.read()).isNotEqualTo(-1);
+                    }
+                    result.abort();
+                    result.abort();
+                    assertThatThrownBy(stream::verify).isInstanceOf(IOException.class).hasMessageContaining("aborted");
+                    assertThatThrownBy(stream::read).isInstanceOf(IOException.class).hasMessageContaining("aborted");
+                }
+            }
+            assertThat(aborts.get()).isEqualTo(2);
         }
     }
 
@@ -271,50 +433,30 @@ public class OSSEncryptionClientTest {
     }
 
     @Test
-    void gcmRejectsTamperedMissingAndMalformedTags() {
+    void gcmRejectsDraftHeadersAndRequiresFormatSuffix() {
         OSSEncryptionClient gcm = gcmClient(testRsaMasterCipher());
         putGcmTestObject(gcm);
-        StubOSSClient.StoredObject stored = stubClient.getStored("b", "gcm");
-        Map<String, String> headers = stored.headers;
-        String algorithm = CryptoHeaders.X_OSS_META_CRYPTO_CEK_ALG;
-        String tagHeader = CryptoHeaders.X_OSS_META_CRYPTO_TAG;
-        int size = stored.body.length - 16;
-        byte[] tag = Arrays.copyOfRange(stored.body, size, stored.body.length);
-        headers.put(tagHeader, Base64.getEncoder().encodeToString(tag));
-        assertThatThrownBy(() -> gcm.getObject(gcmGetRequest())).hasMessageContaining("Conflicting GCM authentication tag");
-        headers.put(algorithm, "AES/GCM/NoPadding,future-version");
-        assertThatThrownBy(() -> gcm.getObject(gcmGetRequest())).hasMessageContaining("Unknown GCM");
-        headers.put(algorithm, "AES/GCM/NoPadding");
-        headers.put(CryptoHeaders.X_OSS_META_CRYPTO_FORMAT, "future-version");
-        assertThatThrownBy(() -> gcm.getObject(gcmGetRequest())).hasMessageContaining("Unknown GCM");
-        headers.remove(CryptoHeaders.X_OSS_META_CRYPTO_FORMAT);
-        stubClient.objects.put("b/gcm", new StubOSSClient.StoredObject(Arrays.copyOf(stored.body, size), headers));
-        assertThat(readStream(gcm.getObject(gcmGetRequest()).body())).isEqualTo("binary data");
-        tag[0] ^= 1;
-        headers.put(tagHeader, Base64.getEncoder().encodeToString(tag));
-        assertThatThrownBy(() -> gcm.getObject(gcmGetRequest()))
-                .isInstanceOf(IllegalStateException.class).hasMessageContaining("GCM authentication failed");
-        for (String invalid : Arrays.asList("?", "AA==", null)) {
-            if (invalid == null) {
-                headers.remove(tagHeader);
-            } else {
-                headers.put(tagHeader, invalid);
-            }
-            assertThatThrownBy(() -> gcm.getObject(gcmGetRequest())).isInstanceOf(IllegalArgumentException.class);
+        Map<String, String> headers = stubClient.getStored("b", "gcm").headers;
+        for (String header : Arrays.asList(CryptoHeaders.X_OSS_META_CRYPTO_TAG, CryptoHeaders.X_OSS_META_CRYPTO_FORMAT,
+                CryptoHeaders.X_OSS_META_CRYPTO_MESSAGE_ID, CryptoHeaders.X_OSS_META_CRYPTO_KEY_COMMITMENT)) {
+            headers.put(header, "unused");
+            assertThatThrownBy(() -> gcm.getObject(gcmGetRequest()))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Unsupported GCM envelope metadata");
+            headers.remove(header);
+        }
+        for (String algorithm : Arrays.asList("AES/GCM/NoPadding,future-version", "AES/GCM/NoPadding")) {
+            headers.put(CryptoHeaders.X_OSS_META_CRYPTO_CEK_ALG, algorithm);
+            assertThatThrownBy(() -> gcm.getObject(gcmGetRequest()))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Unknown GCM envelope format");
         }
     }
 
     @Test
-    void gcmRejectsAmbiguousAndMalformedAlgorithmFormats() {
+    void gcmRejectsMalformedAlgorithmFormats() {
         OSSEncryptionClient gcm = gcmClient(testRsaMasterCipher());
         putGcmTestObject(gcm);
         Map<String, String> headers = stubClient.getStored("b", "gcm").headers;
         String algorithm = CryptoHeaders.X_OSS_META_CRYPTO_CEK_ALG;
-        String format = CryptoHeaders.X_OSS_META_CRYPTO_FORMAT;
-        headers.put(format, CryptoHeaders.GCM_TAIL_V1);
-        assertThatThrownBy(() -> gcm.getObject(gcmGetRequest()))
-                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Conflicting GCM envelope format");
-        headers.remove(format);
         for (String malformed : Arrays.asList(",gcm-tail-v1", "AES/GCM/NoPadding,", "AES/GCM/NoPadding,gcm-tail-v1,extra")) {
             headers.put(algorithm, malformed);
             assertThatThrownBy(() -> gcm.getObject(gcmGetRequest()))
@@ -329,7 +471,7 @@ public class OSSEncryptionClientTest {
         OSSEncryptionClient gcm = gcmClient(testRsaMasterCipher());
         putGcmTestObject(encClient);
         assertThatThrownBy(() -> gcm.getObject(gcmGetRequest()))
-                .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("AES-GCM");
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Unknown GCM envelope format");
         stubClient.getStored("b", "gcm").headers.clear();
         assertThatThrownBy(() -> gcm.getObject(gcmGetRequest()))
                 .isInstanceOf(RuntimeException.class).hasMessageContaining("Encrypted CEK or IV");
@@ -482,13 +624,14 @@ public class OSSEncryptionClientTest {
         }
     }
 
-    @Test
-    void gcmUsesConfiguredResponseBodyLimitForBothEnvelopeFormats() throws Exception {
+    @ParameterizedTest
+    @EnumSource(value = ContentEncryptionAlgorithm.class, names = {"AES_GCM", "AES_GCM_WITH_KEY_COMMITMENT"})
+    void gcmUsesConfiguredResponseBodyLimitForBothEnvelopeFormats(ContentEncryptionAlgorithm algorithm) throws Exception {
         MasterCipher master = testRsaMasterCipher();
         byte[] plaintext = new byte[17];
         new Random(42).nextBytes(plaintext);
-        OSSEncryptionClient small = gcmClient(master, 32);
-        OSSEncryptionClient exact = gcmClient(master, 33);
+        OSSEncryptionClient small = gcmClient(master, algorithm, 32);
+        OSSEncryptionClient exact = gcmClient(master, algorithm, 33);
         small.putObject(PutObjectRequest.newBuilder().bucket("b").key("gcm")
                 .body(BinaryData.fromBytes(plaintext)).build());
         assertThatThrownBy(() -> small.getObject(gcmGetRequest()))
@@ -499,16 +642,112 @@ public class OSSEncryptionClientTest {
         stored.body[stored.body.length - 1] ^= 1;
         assertThatThrownBy(() -> exact.getObject(gcmGetRequest()))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("GCM authentication failed");
-        stored.body[stored.body.length - 1] ^= 1;
 
-        int size = stored.body.length - 16;
-        stored.headers.put(CryptoHeaders.X_OSS_META_CRYPTO_CEK_ALG, "AES/GCM/NoPadding");
-        stored.headers.put(CryptoHeaders.X_OSS_META_CRYPTO_TAG,
-                Base64.getEncoder().encodeToString(Arrays.copyOfRange(stored.body, size, stored.body.length)));
-        stubClient.objects.put("b/gcm", new StubOSSClient.StoredObject(Arrays.copyOf(stored.body, size), stored.headers));
-        assertThatThrownBy(() -> gcmClient(master, 16).getObject(gcmGetRequest()))
-                .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("16 bytes");
-        assertThat(readBytes(gcmClient(master, 17).getObject(gcmGetRequest()).body())).isEqualTo(plaintext);
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"1024, false", "65536, false", "1024, true", "65536, true"})
+    void syncGcmRejectsOversizedApacheResponseBeforeBodyArrives(int size, boolean apache4) throws Exception {
+        MasterCipher master = testRsaMasterCipher();
+        byte[] plaintext = new byte[size];
+        new Random(42).nextBytes(plaintext);
+        try (OSSEncryptionClient writer = gcmClient(master)) {
+            writer.putObject(PutObjectRequest.newBuilder().bucket("b").key("gcm")
+                    .body(BinaryData.fromBytes(plaintext)).build());
+        }
+        StubOSSClient.StoredObject stored = stubClient.getStored("b", "gcm");
+        CountDownLatch headersSent = new CountDownLatch(1);
+        CountDownLatch sendBody = new CountDownLatch(1);
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            try {
+                stored.headers.forEach((key, value) -> {
+                    if (key.startsWith("x-oss-meta-")) {
+                        exchange.getResponseHeaders().set(key, value);
+                    }
+                });
+                exchange.sendResponseHeaders(200, stored.body.length);
+                if (exchange.getRequestURI().getPath().endsWith("/slow")) {
+                    headersSent.countDown();
+                    if (!sendBody.await(15, TimeUnit.SECONDS)) {
+                        return;
+                    }
+                }
+                exchange.getResponseBody().write(stored.body);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                exchange.close();
+            }
+        });
+        server.start();
+        String endpoint = "http://127.0.0.1:" + server.getAddress().getPort();
+        GetObjectRequest get = GetObjectRequest.newBuilder().bucket("local-test-bucket").key("gcm").build();
+        try (Apache4HttpClient transport = apache4 ? Apache4HttpClient.createDefault() : null;
+             OSSEncryptionClient bounded = syncGcmLocalClient(endpoint, master, stored.body.length - 1L, transport);
+             OSSEncryptionClient exact = syncGcmLocalClient(endpoint, master, stored.body.length, transport)) {
+            try {
+                CompletableFuture<Void> rejected = CompletableFuture.runAsync(() ->
+                        assertThatThrownBy(() -> bounded.getObject(get.toBuilder().key("slow").build()))
+                                .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("configured buffer size"));
+                assertThat(headersSent.await(5, TimeUnit.SECONDS)).isTrue();
+                rejected.get(5, TimeUnit.SECONDS);
+            } finally {
+                sendBody.countDown();
+            }
+            try (GetObjectResult result = exact.getObject(get)) {
+                assertThat(readBytes(result.body())).isEqualTo(plaintext);
+            }
+            try (GetObjectResult result = exact.unwrap().getObject(get)) {
+                assertThat(readBytes(result.body())).isEqualTo(stored.body);
+            }
+        } finally {
+            sendBody.countDown();
+            server.stop(0);
+        }
+    }
+
+    private static OSSEncryptionClient syncGcmLocalClient(String endpoint, MasterCipher master, long limit,
+                                                           HttpClient transport) {
+        OSSClientBuilder builder = OSSClient.newBuilder().region("cn-hangzhou").endpoint(endpoint).usePathStyle(true)
+                .credentialsProvider(new StaticCredentialsProvider("ak", "sk"));
+        if (transport != null) {
+            builder.httpClient(transport);
+        }
+        return new OSSEncryptionClient(builder.build(), EncryptionConfiguration.newBuilder()
+                .algorithm(ContentEncryptionAlgorithm.AES_GCM).masterCipher(master).setBufferSize(limit).build());
+    }
+
+    @Test
+    void syncGcmAbortsWhenActualBodyExceedsLimit() throws Exception {
+        MasterCipher master = testRsaMasterCipher();
+        try (OSSEncryptionClient writer = gcmClient(master)) {
+            putGcmTestObject(writer);
+        }
+        int limit = stubClient.getStored("b", "gcm").body.length;
+        ByteArrayInputStream body = new ByteArrayInputStream(new byte[limit + 2]);
+        List<String> cleanup = new ArrayList<>();
+        OSSClient transport = new StubOSSClient() {
+            @Override
+            public GetObjectResult getObject(GetObjectRequest request, OperationOptions options) {
+                GetObjectResult raw = stubClient.getObject(request, options);
+                return raw.toBuilder().innerBody(com.aliyun.sdk.service.oss2.transport.AbortableInputStream
+                        .create(new FilterInputStream(body) {
+                            @Override
+                            public void close() throws IOException {
+                                cleanup.add("close");
+                                super.close();
+                            }
+                        }, () -> cleanup.add("abort"))).build();
+            }
+        };
+        try (OSSEncryptionClient reader = new OSSEncryptionClient(transport, EncryptionConfiguration.newBuilder()
+                .masterCipher(master).algorithm(ContentEncryptionAlgorithm.AES_GCM).setBufferSize(limit).build())) {
+            assertThatThrownBy(() -> reader.getObject(gcmGetRequest())).isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("exceeds its declared Content-Length");
+            assertThat(body.available()).isEqualTo(1);
+            assertThat(cleanup).containsExactly("abort", "close");
+        }
     }
 
     @Test
@@ -535,7 +774,7 @@ public class OSSEncryptionClientTest {
     }
 
     @Test
-    void delayedGcmDownloadStreamsBeyondTheConfiguredBufferAndAuthenticatesAtEof() throws Exception {
+    void postDownloadStreamsBeyondTheConfiguredBufferAndClosesTheBody() throws Exception {
         AtomicInteger bytesRead = new AtomicInteger();
         AtomicInteger closes = new AtomicInteger();
         stubClient = new StubOSSClient() {
@@ -561,68 +800,57 @@ public class OSSEncryptionClientTest {
             }
         };
         MasterCipher master = testRsaMasterCipher();
-        OSSEncryptionClient delayed = delayedGcmClient(master);
         byte[] plaintext = new byte[3 * 8192 + 7];
         new Random(42).nextBytes(plaintext);
-        delayed.putObject(PutObjectRequest.newBuilder().bucket("b").key("gcm")
-                .body(BinaryData.fromBytes(plaintext)).build());
-        assertThatThrownBy(() -> gcmClient(master, 16).getObject(gcmGetRequest()))
-                .isInstanceOf(UnsupportedOperationException.class);
-        closes.set(0);
+        try (OSSEncryptionClient client = postDownloadGcmClient(master, ContentEncryptionAlgorithm.AES_GCM)) {
+            client.putObject(PutObjectRequest.newBuilder().bucket("b").key("gcm")
+                    .body(BinaryData.fromBytes(plaintext)).build());
 
-        GetObjectResult result = delayed.getObject(gcmGetRequest());
-        assertThat(result.contentLength()).isEqualTo((long) plaintext.length);
-        try (InputStream body = result.body()) {
-            assertThat(bytesRead.get()).isZero();
-            assertThat(body.read()).isEqualTo(plaintext[0] & 0xff);
-            assertThat(bytesRead.get()).isPositive().isLessThan(plaintext.length);
-            assertThat(readBytes(body)).isEqualTo(Arrays.copyOfRange(plaintext, 1, plaintext.length));
-            assertThat(body.read()).isEqualTo(-1);
-        }
-        assertThat(closes.get()).isEqualTo(1);
+            try (GetObjectResult result = client.getObject(gcmGetRequest())) {
+                assertThat(result.contentLength()).isEqualTo((long) plaintext.length);
+                VerifiableInputStream body = (VerifiableInputStream) result.body();
+                assertThat(bytesRead.get()).isZero();
+                assertThat(body.read()).isEqualTo(plaintext[0] & 0xff);
+                assertThat(bytesRead.get()).isPositive().isLessThan(plaintext.length);
+                assertThat(readBytes(body)).isEqualTo(Arrays.copyOfRange(plaintext, 1, plaintext.length));
+                body.verify();
+            }
+            assertThat(closes.get()).isEqualTo(1);
 
-        StubOSSClient.StoredObject stored = stubClient.getStored("b", "gcm");
-        stored.body[stored.body.length - 1] ^= 1;
-        try (InputStream body = delayed.getObject(gcmGetRequest()).body()) {
-            assertThat(body.read()).isEqualTo(plaintext[0] & 0xff);
-            assertThatThrownBy(() -> {
-                byte[] buffer = new byte[8192];
-                while (body.read(buffer) != -1) {
-                    // Read through EOF to force tag verification.
-                }
-            }).isInstanceOf(IOException.class).hasMessageContaining("GCM authentication failed");
-        }
-        assertThat(closes.get()).isEqualTo(2);
-        try (InputStream body = delayed.getObject(gcmGetRequest()).body()) {
-            assertThat(body.read()).isEqualTo(plaintext[0] & 0xff);
-        }
-        assertThat(closes.get()).isEqualTo(3);
-    }
-
-    @Test
-    void delayedGcmDownloadHandlesEmptyObjectsAndDetachedTags() throws Exception {
-        OSSEncryptionClient client = delayedGcmClient(testRsaMasterCipher());
-        client.putObject(PutObjectRequest.newBuilder().bucket("b").key("gcm")
-                .body(BinaryData.fromBytes(new byte[0])).build());
-        try (InputStream body = client.getObject(gcmGetRequest()).body()) {
-            assertThat(body.read()).isEqualTo(-1);
-        }
-        putGcmTestObject(client);
-        StubOSSClient.StoredObject stored = stubClient.getStored("b", "gcm");
-        int size = stored.body.length - 16;
-        stored.headers.put(CryptoHeaders.X_OSS_META_CRYPTO_CEK_ALG, "AES/GCM/NoPadding");
-        stored.headers.put(CryptoHeaders.X_OSS_META_CRYPTO_TAG, Base64.getEncoder()
-                .encodeToString(Arrays.copyOfRange(stored.body, size, stored.body.length)));
-        stubClient.objects.put("b/gcm", new StubOSSClient.StoredObject(Arrays.copyOf(stored.body, size), stored.headers));
-        try (InputStream body = client.getObject(gcmGetRequest()).body()) {
-            assertThat(readStream(body)).isEqualTo("binary data");
+            StubOSSClient.StoredObject stored = stubClient.getStored("b", "gcm");
+            stored.body[stored.body.length - 1] ^= 1;
+            try (GetObjectResult result = client.getObject(gcmGetRequest())) {
+                VerifiableInputStream body = (VerifiableInputStream) result.body();
+                assertThat(readBytes(body)).isEqualTo(plaintext);
+                assertThatThrownBy(body::verify).isInstanceOf(IOException.class)
+                        .hasMessageContaining("GCM authentication failed");
+            }
+            assertThat(closes.get()).isEqualTo(2);
+            try (GetObjectResult result = client.getObject(gcmGetRequest())) {
+                assertThat(result.body().read()).isEqualTo(plaintext[0] & 0xff);
+            }
+            assertThat(closes.get()).isEqualTo(3);
         }
     }
 
-    private OSSEncryptionClient delayedGcmClient(MasterCipher master) {
+    @ParameterizedTest
+    @EnumSource(value = ContentEncryptionAlgorithm.class, names = {"AES_GCM", "AES_GCM_WITH_KEY_COMMITMENT"})
+    void postDownloadAuthenticatesEmptyObjects(ContentEncryptionAlgorithm algorithm) throws Exception {
+        try (OSSEncryptionClient client = postDownloadGcmClient(testRsaMasterCipher(), algorithm)) {
+            client.putObject(PutObjectRequest.newBuilder().bucket("b").key("gcm")
+                    .body(BinaryData.fromBytes(new byte[0])).build());
+            try (GetObjectResult result = client.getObject(gcmGetRequest())) {
+                VerifiableInputStream body = (VerifiableInputStream) result.body();
+                assertThat(body.read()).isEqualTo(-1);
+                body.verify();
+            }
+        }
+    }
+
+    private OSSEncryptionClient postDownloadGcmClient(MasterCipher master, ContentEncryptionAlgorithm algorithm) {
         return new OSSEncryptionClient(stubClient, EncryptionConfiguration.newBuilder()
-                .masterCipher(master).algorithm(ContentEncryptionAlgorithm.AES_GCM)
-                .setBufferSize(16).enableDelayedAuthenticationMode(true).build());
+                .masterCipher(master).algorithm(algorithm)
+                .setBufferSize(16).enablePostDownloadAuthentication(true).build());
     }
 
     @Test
@@ -723,8 +951,13 @@ public class OSSEncryptionClientTest {
     }
 
     private OSSEncryptionClient gcmClient(MasterCipher masterCipher, long downloadBufferSize) {
+        return gcmClient(masterCipher, ContentEncryptionAlgorithm.AES_GCM, downloadBufferSize);
+    }
+
+    private OSSEncryptionClient gcmClient(MasterCipher masterCipher, ContentEncryptionAlgorithm algorithm,
+                                         long downloadBufferSize) {
         return new OSSEncryptionClient(stubClient, EncryptionConfiguration.newBuilder()
-                .masterCipher(masterCipher).algorithm(ContentEncryptionAlgorithm.AES_GCM)
+                .masterCipher(masterCipher).algorithm(algorithm)
                 .setBufferSize(downloadBufferSize).build());
     }
 
@@ -752,12 +985,7 @@ public class OSSEncryptionClientTest {
         Map<String, String> envelope = new HashMap<>();
         ByteArrayOutputStream encrypted = new ByteArrayOutputStream();
         AtomicInteger calls = new AtomicInteger();
-        HttpClient http = new HttpClient() {
-            @Override
-            public boolean supportsAsyncResponseHeadersRead() {
-                return true;
-            }
-
+        HttpClient http = new AsyncResponseConsumerTransport() {
             @Override
             public ResponseMessage send(RequestMessage request, RequestContext context) {
                 throw new AssertionError("Synchronous transport must not be called");
@@ -770,7 +998,7 @@ public class OSSEncryptionClientTest {
                     byte[] wire = readBytes(request.body().toStream());
                     assertThat(wire).hasSize(input.length + 16);
                     assertThat(request.headers()).containsEntry(CryptoHeaders.X_OSS_META_CRYPTO_CEK_ALG,
-                            committed ? "AES-256-GCM-HKDF-SHA512-COMMIT-KEY,gcm-commit-v1" : "AES/GCM/NoPadding,gcm-tail-v1")
+                            committed ? "AES-256-GCM-HKDF-SHA512-COMMIT-KEY,gcm-commit-v2" : "AES/GCM/NoPadding,gcm-tail-v1")
                             .doesNotContainKeys(CryptoHeaders.X_OSS_META_CRYPTO_FORMAT, CryptoHeaders.X_OSS_META_CRYPTO_TAG);
                     request.headers().forEach((key, value) -> {
                         if (key.startsWith("x-oss-meta-")) {
@@ -780,18 +1008,17 @@ public class OSSEncryptionClientTest {
                     encrypted.write(wire, 0, wire.length);
                     return CompletableFuture.completedFuture(ResponseMessage.newBuilder().statusCode(200).build());
                 }
-                assertThat(context.get(RequestContext.Key.HTTP_COMPLETION_OPTION))
-                        .isEqualTo(RequestContext.HttpCompletionOption.ResponseHeadersRead);
+                assertThat(context.get(RequestContext.Key.HTTP_COMPLETION_OPTION)).isNull();
                 Map<String, String> headers = new HashMap<>(envelope);
                 byte[] wire = encrypted.toByteArray();
-                if (call == 3) {
-                    headers.put(CryptoHeaders.X_OSS_META_CRYPTO_CEK_ALG,
-                            committed ? CryptoHeaders.GCM_COMMIT_CEK_ALG : "AES/GCM/NoPadding");
-                    headers.put(CryptoHeaders.X_OSS_META_CRYPTO_FORMAT,
-                            committed ? CryptoHeaders.GCM_COMMIT_V1 : CryptoHeaders.GCM_TAIL_V1);
+                if (call == 3 && committed) {
+                    useLegacyCommitmentEnvelope(headers, true);
+                } else if (call == 3) {
+                    headers.put(CryptoHeaders.X_OSS_META_CRYPTO_CEK_ALG, "AES/GCM/NoPadding");
+                    headers.put(CryptoHeaders.X_OSS_META_CRYPTO_FORMAT, CryptoHeaders.GCM_TAIL_V1);
                 } else if (call == 4 && committed) {
-                    headers.put(CryptoHeaders.X_OSS_META_CRYPTO_KEY_COMMITMENT,
-                            Base64.getEncoder().encodeToString(new byte[28]));
+                    headers.put(CryptoHeaders.X_OSS_META_CRYPTO_IV, commitmentStart(headers)[0] + ","
+                            + Base64.getEncoder().encodeToString(new byte[28]));
                 } else if (call == 4) {
                     headers.put(CryptoHeaders.X_OSS_META_CRYPTO_CEK_ALG, "AES/GCM/NoPadding");
                     headers.put(CryptoHeaders.X_OSS_META_CRYPTO_TAG, Base64.getEncoder().encodeToString(
@@ -799,8 +1026,16 @@ public class OSSEncryptionClientTest {
                     wire = Arrays.copyOf(wire, input.length);
                 }
                 headers.put("Content-Length", Integer.toString(wire.length));
-                return CompletableFuture.completedFuture(ResponseMessage.newBuilder().statusCode(200).headers(headers)
-                        .body(BinaryData.fromStream(new ByteArrayInputStream(wire))).build());
+                try {
+                    java.nio.channels.WritableByteChannel channel = (java.nio.channels.WritableByteChannel)
+                            context.get(RequestContext.Key.RESPONSE_CONSUMER_SUPPLIER).get();
+                    channel.write(java.nio.ByteBuffer.wrap(wire));
+                    return CompletableFuture.completedFuture(ResponseMessage.newBuilder().statusCode(200).headers(headers).build());
+                } catch (IOException error) {
+                    CompletableFuture<ResponseMessage> failed = new CompletableFuture<>();
+                    failed.completeExceptionally(error);
+                    return failed;
+                }
             }
         };
         OSSAsyncClient raw = OSSAsyncClient.newBuilder().region("cn-hangzhou").httpClient(http)
@@ -811,29 +1046,36 @@ public class OSSEncryptionClientTest {
                     .body(BinaryData.fromBytes(input)).build();
             assertThat(gcm.putObjectAsync(put).get(5, TimeUnit.SECONDS).statusCode()).isEqualTo(200);
             GetObjectRequest get = GetObjectRequest.newBuilder().bucket(put.bucket()).key(put.key()).build();
-            for (int i = 0; i < (committed ? 2 : 3); i++) {
-                try (GetObjectResult result = gcm.getObjectAsync(get).get(5, TimeUnit.SECONDS)) {
-                    assertThat(result.contentLength()).isEqualTo(input.length);
-                    assertThat(readBytes(result.body())).isEqualTo(input);
-                }
+            try (GetObjectResult result = gcm.getObjectAsync(get).get(5, TimeUnit.SECONDS)) {
+                assertThat(result.contentLength()).isEqualTo(input.length);
+                assertThat(readBytes(result.body())).isEqualTo(input);
             }
-            if (committed) {
-                assertThatThrownBy(() -> gcm.getObjectAsync(get).get(5, TimeUnit.SECONDS))
-                        .hasCauseInstanceOf(IllegalStateException.class)
-                        .hasStackTraceContaining("key commitment validation failed");
-            }
+            assertThatThrownBy(() -> gcm.getObjectAsync(get).get(5, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(IllegalArgumentException.class)
+                    .hasStackTraceContaining("Unsupported GCM envelope metadata");
+            assertThatThrownBy(() -> gcm.getObjectAsync(get).get(5, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(committed ? IllegalStateException.class : IllegalArgumentException.class)
+                    .hasStackTraceContaining(committed ? "key commitment validation failed" : "Unsupported GCM envelope metadata");
             assertThat(calls.get()).isEqualTo(4);
         }
     }
 
-    @Test
-    void asyncGcmRejectsNonStreamingTransportBeforeSending() throws Exception {
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void asyncGcmRejectsTransportThatIgnoresSupplier(boolean declaresSupport) throws Exception {
         AtomicInteger requests = new AtomicInteger();
-        HttpClient http = new HttpClient() {
+        AsyncResponseConsumerTransport ignoresSupplier = new AsyncResponseConsumerTransport() {
             @Override
             public CompletableFuture<ResponseMessage> sendAsync(RequestMessage request, RequestContext context) {
                 requests.incrementAndGet();
-                throw new AssertionError("The transport does not support streaming responses");
+                return CompletableFuture.completedFuture(ResponseMessage.newBuilder().statusCode(200)
+                        .headers(Collections.singletonMap("Content-Length", "16")).body(BinaryData.fromBytes(new byte[16])).build());
+            }
+        };
+        HttpClient http = declaresSupport ? ignoresSupplier : new HttpClient() {
+            @Override
+            public CompletableFuture<ResponseMessage> sendAsync(RequestMessage request, RequestContext context) {
+                return ignoresSupplier.sendAsync(request, context);
             }
         };
         OSSAsyncClient raw = OSSAsyncClient.newBuilder().region("cn-hangzhou").httpClient(http)
@@ -842,17 +1084,17 @@ public class OSSEncryptionClientTest {
                 .masterCipher(testRsaMasterCipher()).algorithm(ContentEncryptionAlgorithm.AES_GCM).build())) {
             GetObjectRequest get = GetObjectRequest.newBuilder().bucket("test-bucket").key("gcm").build();
             assertThatThrownBy(() -> gcm.getObjectAsync(get).get(5, TimeUnit.SECONDS))
-                    .hasRootCauseInstanceOf(UnsupportedOperationException.class)
-                    .hasStackTraceContaining("requires a streaming async transport");
-            assertThat(requests.get()).isZero();
+                    .hasRootCauseInstanceOf(declaresSupport ? IOException.class : UnsupportedOperationException.class)
+                    .hasStackTraceContaining("requires transport support for the response consumer supplier");
+            assertThat(requests.get()).isEqualTo(declaresSupport ? 1 : 0);
         }
     }
 
     @ParameterizedTest
     @EnumSource(value = ContentEncryptionAlgorithm.class, names = {"AES_GCM", "AES_GCM_WITH_KEY_COMMITMENT"})
-    void asyncGcmUsesApacheStreamingForSizeChecksAndDelayedAuthentication(ContentEncryptionAlgorithm algorithm)
+    void asyncGcmUsesApacheSuppliersForBoundedAndPostDownloadAuthentication(ContentEncryptionAlgorithm algorithm)
             throws Exception {
-        byte[] plaintext = new byte[256 * 1024];
+        byte[] plaintext = new byte[256 * 1024 + 1];
         new Random(42).nextBytes(plaintext);
         MasterCipher master = testRsaMasterCipher();
         try (OSSEncryptionClient sync = gcmClient(master, algorithm)) {
@@ -864,7 +1106,7 @@ public class OSSEncryptionClientTest {
         corrupted[corrupted.length - 1] ^= 1;
         CountDownLatch finishResponse = new CountDownLatch(1);
         CountDownLatch finishDelayed = new CountDownLatch(1);
-        CountDownLatch finishEarly = new CountDownLatch(1);
+        CountDownLatch responseStarted = new CountDownLatch(1);
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/", exchange -> {
             try {
@@ -877,11 +1119,13 @@ public class OSSEncryptionClientTest {
                 byte[] wire = path.endsWith("/tampered") ? corrupted : stored.body;
                 exchange.sendResponseHeaders(200, wire.length);
                 OutputStream out = exchange.getResponseBody();
-                if (path.endsWith("/slow") || path.endsWith("/delayed") || path.endsWith("/early")) {
+                if (path.endsWith("/slow") || path.endsWith("/delayed")) {
                     out.write(wire, 0, 16 * 1024);
                     out.flush();
-                    CountDownLatch gate = path.endsWith("/slow") ? finishResponse
-                            : path.endsWith("/delayed") ? finishDelayed : finishEarly;
+                    CountDownLatch gate = path.endsWith("/slow") ? finishResponse : finishDelayed;
+                    if (path.endsWith("/delayed")) {
+                        responseStarted.countDown();
+                    }
                     if (gate.await(15, TimeUnit.SECONDS)) {
                         out.write(wire, 16 * 1024, wire.length - 16 * 1024);
                     }
@@ -900,56 +1144,429 @@ public class OSSEncryptionClientTest {
         String endpoint = "http://127.0.0.1:" + server.getAddress().getPort();
         GetObjectRequest get = GetObjectRequest.newBuilder().bucket("local-test-bucket").key("gcm").build();
         GetObjectRequest slow = get.toBuilder().key("slow").build();
-        try (OSSEncryptionClient buffered = asyncGcmLocalClient(endpoint, master, algorithm, stored.body.length - 1, false);
-             OSSEncryptionClient delayed = asyncGcmLocalClient(endpoint, master, algorithm, 16, true);
-             OSSEncryptionClient exact = asyncGcmLocalClient(endpoint, master, algorithm, stored.body.length, false)) {
-            assertThatThrownBy(() -> buffered.getObjectAsync(slow).get(5, TimeUnit.SECONDS))
-                    .isInstanceOf(ExecutionException.class).hasCauseInstanceOf(UnsupportedOperationException.class);
-            assertThat(finishResponse.getCount()).isEqualTo(1);
+        try (OSSEncryptionClient bounded = asyncGcmLocalClient(endpoint, master, algorithm, 1024, false);
+             OSSEncryptionClient exact = asyncGcmLocalClient(endpoint, master, algorithm, stored.body.length, true)) {
+            assertThatThrownBy(() -> bounded.getObjectAsync(slow).get(5, TimeUnit.SECONDS))
+                    .isInstanceOf(ExecutionException.class).hasStackTraceContaining("exceeds the configured buffer size");
             finishResponse.countDown();
-            try (GetObjectResult result = delayed.getObjectAsync(get.toBuilder().key("delayed").build())
-                    .get(5, TimeUnit.SECONDS)) {
-                assertThat(CompletableFuture.supplyAsync(() -> {
-                    try {
-                        return result.body().read();
-                    } catch (IOException e) {
-                        throw new UncheckedIOException(e);
-                    }
-                }).get(5, TimeUnit.SECONDS)).isEqualTo(plaintext[0] & 0xff);
-                assertThat(finishDelayed.getCount()).isEqualTo(1);
-                finishDelayed.countDown();
-                assertThat(readBytes(result.body())).isEqualTo(Arrays.copyOfRange(plaintext, 1, plaintext.length));
+            ByteArrayOutputStream sink = new ByteArrayOutputStream();
+            AtomicInteger openings = new AtomicInteger();
+            BinaryDataConsumerSupplier supplier = testSink(() -> {
+                openings.incrementAndGet();
+                return java.nio.channels.Channels.newChannel(sink);
+            });
+            CompletableFuture<GcmDownloadResult> pending = bounded.getObjectToSinkAsync(
+                    get.toBuilder().key("delayed").build(), supplier);
+            assertThat(responseStarted.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(pending.isDone()).isFalse();
+            assertThat(openings.get()).isZero();
+            finishDelayed.countDown();
+            try (GcmDownloadResult result = pending.get(5, TimeUnit.SECONDS)) {
+                assertThat(result.contentLength()).isEqualTo(plaintext.length);
+                assertThat(sink.toByteArray()).isEqualTo(plaintext);
+                result.verify();
             }
             try (GetObjectResult result = exact.getObjectAsync(get).get(5, TimeUnit.SECONDS)) {
                 assertThat(result.contentLength()).isEqualTo(plaintext.length);
                 assertThat(readBytes(result.body())).isEqualTo(plaintext);
             }
-            try (GetObjectResult result = delayed.getObjectAsync(get.toBuilder().key("tampered").build())
+            sink.reset();
+            try (GcmDownloadResult result = bounded.getObjectToSinkAsync(get.toBuilder().key("tampered").build(), supplier)
                     .get(5, TimeUnit.SECONDS)) {
-                assertThatThrownBy(() -> drain(result.body())).isInstanceOf(IOException.class)
-                        .hasMessageContaining("authentication failed");
+                assertThat(sink.toByteArray()).isEqualTo(plaintext);
+                assertThatThrownBy(result::verify).isInstanceOf(IOException.class).hasMessageContaining("authentication failed");
             }
-            try (GetObjectResult result = delayed.getObjectAsync(get.toBuilder().key("short").build())
-                    .get(5, TimeUnit.SECONDS)) {
-                assertThatThrownBy(() -> drain(result.body())).isInstanceOf(IOException.class);
-            }
-            try (GetObjectResult result = delayed.getObjectAsync(get.toBuilder().key("early").build())
-                    .get(5, TimeUnit.SECONDS)) {
-                InputStream body = result.body();
-                assertThat(finishEarly.getCount()).isEqualTo(1);
-                body.close();
-                assertThatThrownBy(body::read).isInstanceOf(IOException.class).hasMessageContaining("closed");
-            }
-            finishEarly.countDown();
+            assertThatThrownBy(() -> bounded.getObjectToSinkAsync(get.toBuilder().key("short").build(), supplier)
+                    .get(5, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class);
+            assertThat(openings.get()).isEqualTo(2);
+            assertThatThrownBy(() -> bounded.getObjectToSinkAsync(get, testSink(() -> java.nio.channels.Channels.newChannel(
+                    new OutputStream() {
+                        @Override
+                        public void write(int value) throws IOException {
+                            throw new IOException("sink write failed");
+                        }
+                    }))).get(5, TimeUnit.SECONDS)).hasStackTraceContaining("sink write failed");
             try (GetObjectResult result = exact.unwrapAsync().getObjectAsync(get).get(5, TimeUnit.SECONDS)) {
                 assertThat(readBytes(result.body())).isEqualTo(stored.body);
             }
+            sink.reset();
+            GetObjectRequest ordinary = get.toBuilder().dataConsumerSupplier(supplier).build();
+            try (GetObjectResult ignored = exact.unwrapAsync().getObjectAsync(ordinary).get(5, TimeUnit.SECONDS)) {
+                assertThat(sink.toByteArray()).isEqualTo(stored.body);
+            }
+            assertCancelledGcmTransfer(bounded, get, true);
+            assertCancelledGcmTransfer(bounded, get, false);
+            assertLateGcmSinkClosedWithoutWrites(bounded, get);
         } finally {
             finishResponse.countDown();
             finishDelayed.countDown();
-            finishEarly.countDown();
             server.stop(0);
         }
+    }
+
+    private static void assertCancelledGcmTransfer(OSSEncryptionClient client, GetObjectRequest request,
+                                                   boolean autoRelease) throws Exception {
+        CountDownLatch writing = new CountDownLatch(1);
+        CountDownLatch unblock = new CountDownLatch(1);
+        CountDownLatch exited = new CountDownLatch(1);
+        CountDownLatch closeStarted = new CountDownLatch(1);
+        CountDownLatch allowClose = new CountDownLatch(1);
+        CountDownLatch sinkClosed = new CountDownLatch(1);
+        AtomicInteger closes = new AtomicInteger();
+        AtomicInteger writeInterrupts = new AtomicInteger();
+        java.nio.channels.WritableByteChannel sink = new java.nio.channels.WritableByteChannel() {
+            @Override
+            public int write(java.nio.ByteBuffer bytes) throws IOException {
+                writing.countDown();
+                try {
+                    while (true) {
+                        try {
+                            if (!unblock.await(10, TimeUnit.SECONDS)) {
+                                throw new IOException("Timed out waiting to unblock the sink");
+                            }
+                            throw new java.nio.channels.ClosedChannelException();
+                        } catch (InterruptedException ignored) {
+                            writeInterrupts.incrementAndGet();
+                        }
+                    }
+                } finally {
+                    exited.countDown();
+                }
+            }
+
+            @Override
+            public boolean isOpen() {
+                return closes.get() == 0;
+            }
+
+            @Override
+            public void close() throws IOException {
+                closes.incrementAndGet();
+                closeStarted.countDown();
+                try {
+                    if (!allowClose.await(10, TimeUnit.SECONDS)) {
+                        throw new IOException("Timed out waiting to finish closing the sink");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(e);
+                } finally {
+                    unblock.countDown();
+                    sinkClosed.countDown();
+                }
+            }
+        };
+        try {
+            CompletableFuture<GcmDownloadResult> transfer = client.getObjectToSinkAsync(request, testSink(() -> sink, autoRelease));
+            assertThat(writing.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(CompletableFuture.supplyAsync(() -> transfer.cancel(true)).get(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(transfer.isCancelled()).isTrue();
+            if (autoRelease) {
+                assertThat(closeStarted.await(5, TimeUnit.SECONDS)).isTrue();
+                assertThat(sinkClosed.getCount()).isEqualTo(1);
+                allowClose.countDown();
+                assertThat(sinkClosed.await(5, TimeUnit.SECONDS)).isTrue();
+            } else {
+                assertThat(sink.isOpen()).isTrue();
+                assertThat(exited.getCount()).isEqualTo(1);
+                unblock.countDown();
+            }
+            assertThat(exited.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(closes.get()).isEqualTo(autoRelease ? 1 : 0);
+            if (!autoRelease) {
+                assertThat(writeInterrupts.get()).isZero();
+            }
+        } finally {
+            allowClose.countDown();
+            unblock.countDown();
+        }
+    }
+
+    private static void assertLateGcmSinkClosedWithoutWrites(OSSEncryptionClient client, GetObjectRequest request)
+            throws Exception {
+        CountDownLatch opening = new CountDownLatch(1);
+        CountDownLatch returnSink = new CountDownLatch(1);
+        CountDownLatch closed = new CountDownLatch(1);
+        AtomicInteger writes = new AtomicInteger();
+        java.nio.channels.WritableByteChannel sink = new java.nio.channels.WritableByteChannel() {
+            @Override
+            public int write(java.nio.ByteBuffer bytes) {
+                writes.incrementAndGet();
+                int remaining = bytes.remaining();
+                bytes.position(bytes.limit());
+                return remaining;
+            }
+
+            @Override
+            public boolean isOpen() {
+                return closed.getCount() != 0;
+            }
+
+            @Override
+            public void close() {
+                closed.countDown();
+            }
+        };
+        try {
+            CompletableFuture<GcmDownloadResult> transfer = client.getObjectToSinkAsync(request, testSink(() -> {
+                opening.countDown();
+                while (true) {
+                    try {
+                        if (!returnSink.await(10, TimeUnit.SECONDS)) {
+                            throw new AssertionError("Timed out waiting to return the sink");
+                        }
+                        return sink;
+                    } catch (InterruptedException ignored) {
+                        // Simulate a supplier that completes even if interrupted.
+                    }
+                }
+            }));
+            assertThat(opening.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(CompletableFuture.supplyAsync(() -> transfer.cancel(true)).get(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(transfer.isCancelled()).isTrue();
+            assertThat(sink.isOpen()).isTrue();
+            returnSink.countDown();
+            assertThat(closed.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(writes.get()).isZero();
+        } finally {
+            returnSink.countDown();
+        }
+    }
+
+    private static BinaryDataConsumerSupplier testSink(java.util.function.Supplier<Object> open) {
+        return testSink(open, true);
+    }
+
+    private static BinaryDataConsumerSupplier testSink(java.util.function.Supplier<Object> open, boolean autoRelease) {
+        return new BinaryDataConsumerSupplier() {
+            @Override
+            public Object get() {
+                return open.get();
+            }
+
+            @Override
+            public boolean isReplayable() {
+                return false;
+            }
+
+            @Override
+            public boolean autoRelease() {
+                return autoRelease;
+            }
+        };
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"cancel", "orTimeout"})
+    void asyncGcmTerminationDoesNotWaitForInterruptibleSinkClose(String termination) throws Exception {
+        MasterCipher master = testRsaMasterCipher();
+        try (OSSEncryptionClient writer = gcmClient(master)) {
+            putGcmTestObject(writer);
+        }
+        StubOSSClient.StoredObject stored = stubClient.getStored("b", "gcm");
+        GetObjectRequest request = gcmGetRequest().toBuilder().bucket("test-bucket").build();
+        HttpClient http = new AsyncResponseConsumerTransport() {
+            @Override
+            public CompletableFuture<ResponseMessage> sendAsync(RequestMessage request, RequestContext context) {
+                try {
+                    java.nio.channels.WritableByteChannel receiver = (java.nio.channels.WritableByteChannel)
+                            context.get(RequestContext.Key.RESPONSE_CONSUMER_SUPPLIER).get();
+                    receiver.write(java.nio.ByteBuffer.wrap(stored.body));
+                    Map<String, String> headers = new HashMap<>(stored.headers);
+                    headers.put("Content-Length", Integer.toString(stored.body.length));
+                    return CompletableFuture.completedFuture(ResponseMessage.newBuilder().statusCode(200).headers(headers).build());
+                } catch (IOException error) {
+                    throw new java.io.UncheckedIOException(error);
+                }
+            }
+        };
+        CountDownLatch writing = new CountDownLatch(1);
+        CountDownLatch closeStarted = new CountDownLatch(1);
+        CountDownLatch allowClose = new CountDownLatch(1);
+        CountDownLatch sinkClosed = new CountDownLatch(1);
+        CountDownLatch writeExited = new CountDownLatch(1);
+        class InterruptibleSink extends java.nio.channels.spi.AbstractInterruptibleChannel
+                implements java.nio.channels.WritableByteChannel {
+            @Override
+            public int write(java.nio.ByteBuffer bytes) throws IOException {
+                begin();
+                writing.countDown();
+                try {
+                    while (true) {
+                        try {
+                            if (!sinkClosed.await(15, TimeUnit.SECONDS)) {
+                                throw new IOException("Timed out waiting for the sink to close");
+                            }
+                            throw new java.nio.channels.ClosedChannelException();
+                        } catch (InterruptedException ignored) {
+                            // Keep the interruptible section active until the close hook finishes.
+                        }
+                    }
+                } finally {
+                    try {
+                        end(false);
+                    } finally {
+                        writeExited.countDown();
+                    }
+                }
+            }
+
+            @Override
+            protected void implCloseChannel() throws IOException {
+                closeStarted.countDown();
+                try {
+                    if (!allowClose.await(15, TimeUnit.SECONDS)) {
+                        throw new IOException("Timed out waiting to finish closing the sink");
+                    }
+                } catch (InterruptedException error) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(error);
+                } finally {
+                    sinkClosed.countDown();
+                }
+            }
+        }
+        OSSAsyncClient raw = OSSAsyncClient.newBuilder().region("cn-hangzhou").httpClient(http)
+                .credentialsProvider(new StaticCredentialsProvider("ak", "sk")).build();
+        try (OSSEncryptionClient client = OSSEncryptionClient.forAsync(raw, EncryptionConfiguration.newBuilder()
+                .algorithm(ContentEncryptionAlgorithm.AES_GCM).masterCipher(master).build())) {
+            InterruptibleSink sink = new InterruptibleSink();
+            try {
+                CompletableFuture<GcmDownloadResult> transfer = client.getObjectToSinkAsync(request, testSink(() -> sink));
+                if (!writing.await(5, TimeUnit.SECONDS)) {
+                    transfer.get(0, TimeUnit.SECONDS);
+                    throw new AssertionError("The transfer did not reach the sink");
+                }
+                if ("cancel".equals(termination)) {
+                    CompletableFuture<Boolean> cancelled = CompletableFuture.supplyAsync(() -> transfer.cancel(true));
+                    assertThat(closeStarted.await(5, TimeUnit.SECONDS)).isTrue();
+                    assertThat(cancelled.get(5, TimeUnit.SECONDS)).isTrue();
+                    assertThat(transfer.isCancelled()).isTrue();
+                } else {
+                    completeAfterTimeout(transfer, true);
+                    assertThat(closeStarted.await(5, TimeUnit.SECONDS)).isTrue();
+                    assertThatThrownBy(() -> transfer.get(5, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class)
+                            .hasCauseInstanceOf(TimeoutException.class);
+                }
+                assertThat(sinkClosed.getCount()).isEqualTo(1);
+            } finally {
+                allowClose.countDown();
+            }
+            assertThat(writeExited.await(5, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "cancel", "close", "complete", "completeExceptionally", "orTimeout", "completeOnTimeout", "completeAsync"
+    })
+    void asyncGcmEarlyCompletionStopsReceptionAndClosesSpool(String termination) throws Exception {
+        CompletableFuture<java.nio.channels.WritableByteChannel> receiving = new CompletableFuture<>();
+        AtomicInteger requests = new AtomicInteger();
+        CompletableFuture<ResponseMessage> wire = new CompletableFuture<>();
+        HttpClient http = new AsyncResponseConsumerTransport() {
+            @Override
+            public CompletableFuture<ResponseMessage> sendAsync(RequestMessage request, RequestContext context) {
+                requests.incrementAndGet();
+                context.get(RequestContext.Key.ASYNC_REQUEST_CANCEL).thenRun(() -> wire.cancel(true));
+                receiving.complete((java.nio.channels.WritableByteChannel)
+                        context.get(RequestContext.Key.RESPONSE_CONSUMER_SUPPLIER).get());
+                return wire;
+            }
+        };
+        OSSAsyncClient raw = OSSAsyncClient.newBuilder().region("cn-hangzhou").httpClient(http)
+                .credentialsProvider(new StaticCredentialsProvider("ak", "sk")).build();
+        try (OSSEncryptionClient client = OSSEncryptionClient.forAsync(raw, EncryptionConfiguration.newBuilder()
+                .algorithm(ContentEncryptionAlgorithm.AES_GCM).masterCipher(testRsaMasterCipher()).build())) {
+            GetObjectRequest request = GetObjectRequest.newBuilder().bucket("test-bucket").key("gcm").build();
+            AtomicInteger sinkOpens = new AtomicInteger();
+            CompletableFuture<GcmDownloadResult> download = client.getObjectToSinkAsync(request, testSink(() -> {
+                sinkOpens.incrementAndGet();
+                throw new AssertionError("A terminated download must not open a plaintext sink");
+            }));
+            try (java.nio.channels.WritableByteChannel storage = receiving.get(5, TimeUnit.SECONDS)) {
+                storage.write(java.nio.ByteBuffer.wrap(new byte[64]));
+                CompletableFuture<Boolean> stoppedBeforeCompletion = download.handle((value, failure) ->
+                        wire.isCancelled() && !storage.isOpen());
+                IOException manualFailure = new IOException("caller terminated the download");
+                switch (termination) {
+                    case "cancel":
+                        assertThat(download.cancel(true)).isTrue();
+                        break;
+                    case "close":
+                        client.close();
+                        break;
+                    case "complete":
+                        assertThat(download.complete(null)).isTrue();
+                        break;
+                    case "completeExceptionally":
+                        assertThat(download.completeExceptionally(manualFailure)).isTrue();
+                        break;
+                    case "orTimeout":
+                    case "completeOnTimeout":
+                        completeAfterTimeout(download, "orTimeout".equals(termination));
+                        break;
+                    case "completeAsync":
+                        completeDownloadAsync(download);
+                        break;
+                    default:
+                        throw new AssertionError(termination);
+                }
+                assertThat(stoppedBeforeCompletion.get(5, TimeUnit.SECONDS)).isTrue();
+                if ("cancel".equals(termination) || "close".equals(termination)) {
+                    assertThat(download.isCancelled()).isTrue();
+                } else if ("orTimeout".equals(termination)) {
+                    assertThatThrownBy(() -> download.get(5, TimeUnit.SECONDS))
+                            .hasCauseInstanceOf(TimeoutException.class);
+                } else if ("completeExceptionally".equals(termination)) {
+                    assertThatThrownBy(() -> download.get(5, TimeUnit.SECONDS)).hasCause(manualFailure);
+                } else {
+                    assertThat(download.get(5, TimeUnit.SECONDS)).isNull();
+                }
+                assertThat(sinkOpens.get()).isZero();
+                assertThat(wire.isCancelled()).isTrue();
+                assertThat(storage.isOpen()).isFalse();
+                assertThat(requests.get()).isEqualTo(1);
+            }
+        }
+    }
+
+    private static void completeAfterTimeout(CompletableFuture<GcmDownloadResult> download, boolean exceptional)
+            throws ReflectiveOperationException {
+        try {
+            if (exceptional) {
+                CompletableFuture.class.getMethod("orTimeout", long.class, TimeUnit.class)
+                        .invoke(download, 20L, TimeUnit.MILLISECONDS);
+            } else {
+                CompletableFuture.class.getMethod("completeOnTimeout", Object.class, long.class, TimeUnit.class)
+                        .invoke(download, null, 20L, TimeUnit.MILLISECONDS);
+            }
+        } catch (NoSuchMethodException java8) {
+            ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
+            try {
+                timer.schedule(() -> {
+                    if (exceptional) {
+                        download.completeExceptionally(new TimeoutException());
+                    } else {
+                        download.complete(null);
+                    }
+                }, 20L, TimeUnit.MILLISECONDS);
+            } finally {
+                timer.shutdown();
+            }
+        }
+    }
+
+    private static void completeDownloadAsync(CompletableFuture<GcmDownloadResult> download)
+            throws ReflectiveOperationException {
+        java.lang.reflect.Method method;
+        try {
+            method = CompletableFuture.class.getMethod("completeAsync", java.util.function.Supplier.class);
+        } catch (NoSuchMethodException java8) {
+            method = download.getClass().getMethod("completeAsync", java.util.function.Supplier.class);
+            method.setAccessible(true);
+        }
+        assertThat(method.invoke(download, (java.util.function.Supplier<GcmDownloadResult>) () -> null)).isSameAs(download);
     }
 
     @ParameterizedTest
@@ -1062,12 +1679,12 @@ public class OSSEncryptionClientTest {
 
     private static OSSEncryptionClient asyncGcmLocalClient(String endpoint, MasterCipher master,
                                                            ContentEncryptionAlgorithm algorithm, long bufferSize,
-                                                           boolean delayed) {
+                                                           boolean postDownload) {
         OSSAsyncClient raw = OSSAsyncClient.newBuilder().region("cn-hangzhou").endpoint(endpoint).usePathStyle(true)
                 .credentialsProvider(new StaticCredentialsProvider("ak", "sk")).build();
         return OSSEncryptionClient.forAsync(raw, EncryptionConfiguration.newBuilder().masterCipher(master)
                 .algorithm(algorithm).setBufferSize(bufferSize)
-                .enableDelayedAuthenticationMode(delayed).build());
+                .enablePostDownloadAuthentication(postDownload).build());
     }
 
     private static void drain(InputStream input) throws IOException {

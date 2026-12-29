@@ -4,6 +4,7 @@ import com.aliyun.sdk.service.oss2.encryption.ContentEncryptionAlgorithm;
 import com.aliyun.sdk.service.oss2.encryption.EncryptionConfiguration;
 import com.aliyun.sdk.service.oss2.encryption.OSSEncryptionClient;
 import com.aliyun.sdk.service.oss2.encryption.OaepRsaMasterCipher;
+import com.aliyun.sdk.service.oss2.encryption.VerifiableInputStream;
 import com.aliyun.sdk.service.oss2.models.GetObjectRequest;
 import com.aliyun.sdk.service.oss2.models.GetObjectResult;
 import com.aliyun.sdk.service.oss2.utils.IOUtils;
@@ -12,8 +13,10 @@ import org.apache.commons.cli.Option;
 import org.apache.commons.cli.Options;
 import org.apache.commons.cli.ParseException;
 
+import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 
@@ -30,7 +33,7 @@ public class ClientGcmGetObject implements Example {
             String bufferSize) throws Exception {
 
         Path target = Paths.get(downloadPath).toAbsolutePath();
-        if (Files.exists(target)) {
+        if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
             throw new IllegalArgumentException("Download target already exists: " + target);
         }
         EncryptionConfiguration.Builder encryption = EncryptionConfiguration.newBuilder()
@@ -48,8 +51,7 @@ public class ClientGcmGetObject implements Example {
                 encryption.setBufferSize(bufferSize == null ? 128L * 1024 * 1024 : Long.parseLong(bufferSize));
                 break;
             case "delayed":
-                // Stream without the 64 MiB buffer limit. Do not trust plaintext until EOF is reached without error.
-                encryption.enableDelayedAuthenticationMode(true);
+                encryption.enablePostDownloadAuthentication(true);
                 break;
             default:
                 throw new IllegalArgumentException("--download_mode must be default, larger-buffer, or delayed");
@@ -60,16 +62,18 @@ public class ClientGcmGetObject implements Example {
                 .key(key)
                 .build();
 
-        // Keep unverified bytes in a temporary file. Publish the destination only after successful EOF.
         Path temporary = Files.createTempFile(target.getParent(), ".oss-gcm-", ".part");
         try {
             try (OSSEncryptionClient client = ClientGcmPutObject.openClient(endpoint, region, encryption.build());
                  GetObjectResult result = client.getObject(request);
                  OutputStream output = Files.newOutputStream(temporary)) {
                 IOUtils.copy(result.body(), output, 8192);
+                if ("delayed".equals(mode)) {
+                    ((VerifiableInputStream) result.body()).verify();
+                }
             }
-            Files.move(temporary, target);
-        } catch (Exception failure) {
+            publishVerifiedDownload(temporary, target);
+        } catch (Exception | Error failure) {
             try {
                 Files.deleteIfExists(temporary);
             } catch (Exception cleanupFailure) {
@@ -78,6 +82,20 @@ public class ClientGcmGetObject implements Example {
             throw failure;
         }
         System.out.printf("Authenticated download succeeded: mode=%s, file=%s%n", mode, target);
+    }
+
+    static void publishVerifiedDownload(Path temporary, Path target) throws IOException {
+        // A hard link publishes the complete file without replacing an existing target.
+        try {
+            Files.createLink(target, temporary);
+        } catch (UnsupportedOperationException unsupported) {
+            throw new IOException("Atomic publication without replacement requires hard-link support", unsupported);
+        }
+        try {
+            Files.delete(temporary);
+        } catch (IOException | SecurityException cleanupFailure) {
+            System.err.printf("Download published, but could not remove staging file %s: %s%n", temporary, cleanupFailure);
+        }
     }
 
     @Override

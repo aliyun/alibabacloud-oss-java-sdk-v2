@@ -1,7 +1,11 @@
 package com.aliyun.sdk.service.oss2.encryption;
 
+import com.aliyun.sdk.service.oss2.AttributeKey;
+import com.aliyun.sdk.service.oss2.DefaultOSSClient;
+import com.aliyun.sdk.service.oss2.DefaultOSSDualClient;
 import com.aliyun.sdk.service.oss2.OSSAsyncClient;
 import com.aliyun.sdk.service.oss2.OSSClient;
+import com.aliyun.sdk.service.oss2.OperationInput;
 import com.aliyun.sdk.service.oss2.OperationOptions;
 import com.aliyun.sdk.service.oss2.encryption.crypto.CryptoScheme;
 import com.aliyun.sdk.service.oss2.encryption.crypto.GcmCryptoScheme;
@@ -11,10 +15,14 @@ import com.aliyun.sdk.service.oss2.encryption.internal.CryptoHeaders;
 import com.aliyun.sdk.service.oss2.encryption.internal.CryptoUtils;
 import com.aliyun.sdk.service.oss2.encryption.internal.GcmContentCipher;
 import com.aliyun.sdk.service.oss2.encryption.internal.GcmContentCipherBuilder;
+import com.aliyun.sdk.service.oss2.encryption.internal.GcmDownloadStorage;
 import com.aliyun.sdk.service.oss2.encryption.crypto.CryptoCipher;
+import com.aliyun.sdk.service.oss2.internal.ExecuteContext;
 import com.aliyun.sdk.service.oss2.models.*;
-import com.aliyun.sdk.service.oss2.operations.ObjectBasic;
+import com.aliyun.sdk.service.oss2.transform.SerdeObjectBasic;
+import com.aliyun.sdk.service.oss2.transport.Abortable;
 import com.aliyun.sdk.service.oss2.transport.BinaryData;
+import com.aliyun.sdk.service.oss2.transport.BinaryDataConsumerSupplier;
 import com.aliyun.sdk.service.oss2.utils.Base64Utils;
 import com.aliyun.sdk.service.oss2.utils.IOUtils;
 import com.aliyun.sdk.service.oss2.utils.MapUtils;
@@ -23,6 +31,8 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.WritableByteChannel;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.function.Consumer;
@@ -41,12 +51,18 @@ import java.util.function.Supplier;
  */
 public final class OSSEncryptionClient implements AutoCloseable {
 
+    private static final Executor GCM_DOWNLOAD_CLEANUP = Executors.newCachedThreadPool(task -> {
+        Thread thread = new Thread(task, "oss-gcm-download-cleanup");
+        thread.setDaemon(true);
+        return thread;
+    });
+
     private final OSSClient innerClient;
     private final ContentCipherBuilder cipherBuilder;
     private final boolean gcm;
     private final boolean gcmCommitment;
     private final long bufferSize;
-    private final boolean delayedAuthentication;
+    private final boolean postDownloadAuthentication;
     private final Map<String, GcmUpload> gcmUploads = new java.util.concurrent.ConcurrentHashMap<>();
     private final OSSAsyncClient asyncClient;
     private final ExecutorService cryptoExecutor;
@@ -77,7 +93,7 @@ public final class OSSEncryptionClient implements AutoCloseable {
         this.gcm = encryptionConfig.algorithm().isGcm();
         this.gcmCommitment = encryptionConfig.algorithm() == ContentEncryptionAlgorithm.AES_GCM_WITH_KEY_COMMITMENT;
         this.bufferSize = encryptionConfig.bufferSize();
-        this.delayedAuthentication = gcm && encryptionConfig.delayedAuthenticationMode();
+        this.postDownloadAuthentication = gcm && encryptionConfig.postDownloadAuthentication();
         this.cipherBuilder = gcm
                 ? new GcmContentCipherBuilder(encryptionConfig.masterCipher(), cryptoConfig, gcmCommitment)
                 : new AesCtrContentCipherBuilder(encryptionConfig.masterCipher(), cryptoConfig);
@@ -117,7 +133,8 @@ public final class OSSEncryptionClient implements AutoCloseable {
             innerClient.close();
         } else {
             inFlight.forEach(future -> future.cancel(true));
-            cryptoExecutor.shutdownNow();
+            // Interrupting a caller-owned channel can close it implicitly.
+            cryptoExecutor.shutdown();
             asyncClient.close();
         }
     }
@@ -197,9 +214,7 @@ public final class OSSEncryptionClient implements AutoCloseable {
         // 3. Check if response has encryption info
         Map<String, String> headers = result.headers();
         String algorithm = headers.get(CryptoHeaders.X_OSS_META_CRYPTO_CEK_ALG);
-        if (headers.containsKey(CryptoHeaders.X_OSS_META_CRYPTO_TAG)
-                || headers.containsKey(CryptoHeaders.X_OSS_META_CRYPTO_FORMAT)
-                || (algorithm != null && !CryptoScheme.AES_CTR.getContentCipherAlgorithm().equals(algorithm))) {
+        if (algorithm != null && !CryptoScheme.AES_CTR.getContentCipherAlgorithm().equals(algorithm)) {
             UnsupportedOperationException failure = new UnsupportedOperationException(
                     "Object content encryption does not match AES-CTR: " + algorithm);
             try (InputStream ignored = result.body()) {
@@ -448,46 +463,307 @@ public final class OSSEncryptionClient implements AutoCloseable {
         });
     }
 
-    /** Downloads an AES-GCM object. Close the result and read to EOF in delayed authentication mode. */
+    /** Downloads and authenticates an entire AES-GCM object before completing the future. */
     public CompletableFuture<GetObjectResult> getObjectAsync(GetObjectRequest request) {
         return getObjectAsync(request, OperationOptions.defaults());
     }
 
     public CompletableFuture<GetObjectResult> getObjectAsync(GetObjectRequest request, OperationOptions options) {
-        return startAsync(result -> {
-            validateGcmGet(request);
-            CompletableFuture<Void> cancel = new CompletableFuture<>();
-            onCancel(result, () -> cancel.complete(null));
-            if (result.isDone()) {
-                return;
+        GcmDownloadFuture<GetObjectResult> download = new GcmDownloadFuture<>();
+        return startAsync(download, download.state, result -> {
+            receiveGcmAsync(request, options, false, true, download, (wire, cancellation) -> decryptGcmObject(wire, false));
+        });
+    }
+
+    /**
+     * Transfers unverified plaintext to a sink. Call {@link GcmDownloadResult#verify()} before trusting it.
+     * Cancellation or early completion (including a future timeout) stops reception and further writes.
+     * The SDK closes SDK-owned sinks without waiting for their close to finish. A sink returned after
+     * termination is not used and is closed only if SDK-owned. Callers must unblock pending writes
+     * to caller-owned sinks; the SDK does not close or interrupt them.
+     */
+    public CompletableFuture<GcmDownloadResult> getObjectToSinkAsync(GetObjectRequest request,
+            BinaryDataConsumerSupplier supplier) {
+        return getObjectToSinkAsync(request, supplier, OperationOptions.defaults());
+    }
+
+    public CompletableFuture<GcmDownloadResult> getObjectToSinkAsync(GetObjectRequest request,
+            BinaryDataConsumerSupplier supplier, OperationOptions options) {
+        GcmDownloadFuture<GcmDownloadResult> download = new GcmDownloadFuture<>();
+        return startAsync(download, download.state, result -> {
+            Objects.requireNonNull(supplier, "supplier");
+            boolean autoRelease = supplier.autoRelease();
+            receiveGcmAsync(request, options, true, autoRelease, download, (wire, cancellation) -> {
+                try (GetObjectResult plaintext = decryptGcmObject(wire, true)) {
+                    VerifiableInputStream stream = (VerifiableInputStream) plaintext.body();
+                    if (result.isDone()) {
+                        throw new CancellationException();
+                    }
+                    Object instance = supplier.get();
+                    if (!(instance instanceof WritableByteChannel)) {
+                        throw new IOException("The GCM download sink must supply a WritableByteChannel");
+                    }
+                    WritableByteChannel channel = (WritableByteChannel) instance;
+                    try (AutoCloseable owned = autoRelease ? new AutoCloseable() {
+                        private boolean released;
+
+                        @Override
+                        public synchronized void close() throws IOException {
+                            if (!released) {
+                                released = true;
+                                channel.close();
+                            }
+                        }
+                    } : null) {
+                        if (!cancellation.trackSink(owned)) {
+                            throw new CancellationException();
+                        }
+                        byte[] bytes = new byte[8192];
+                        while (!result.isDone()) {
+                            int read = stream.read(bytes);
+                            if (read < 0) {
+                                return new GcmDownloadResult(plaintext.contentLength(), stream);
+                            }
+                            ByteBuffer chunk = ByteBuffer.wrap(bytes, 0, read);
+                            while (chunk.hasRemaining()) {
+                                if (result.isDone()) {
+                                    throw new CancellationException();
+                                }
+                                if (channel.write(chunk) <= 0) {
+                                    throw new IOException("The GCM download sink must make progress on writes");
+                                }
+                            }
+                        }
+                        throw new CancellationException();
+                    }
+                }
+            });
+        });
+    }
+
+    private static final class GcmDownloadFuture<T extends AutoCloseable> extends CompletableFuture<T> {
+        private static final CancellationException CANCEL_REQUESTED = new CancellationException();
+        private final CompletableFuture<T> state = new CompletableFuture<>();
+        private volatile GcmDownloadCancellation cancellation = new GcmDownloadCancellation();
+
+        GcmDownloadFuture() {
+            state.whenComplete((value, failure) -> {
+                if (failure == CANCEL_REQUESTED) {
+                    return;
+                }
+                cancellation = null;
+                if (failure != null) {
+                    super.completeExceptionally(failure);
+                } else if (!super.complete(value)) {
+                    closeQuietly(value);
+                }
+            });
+        }
+
+        private boolean stopTransfer() {
+            if (isDone() || !state.completeExceptionally(CANCEL_REQUESTED)) {
+                return false;
             }
-            ObjectBasic.getObjectStreamAsync(asyncClient, request, singleAttempt(options), cancel)
+            // Stop reception and transfer before notifying callers, without waiting on user sink close.
+            try {
+                cancellation.cancel();
+            } finally {
+                cancellation = null;
+            }
+            return true;
+        }
+
+        @Override
+        public boolean cancel(boolean mayInterruptIfRunning) {
+            return stopTransfer() ? super.cancel(mayInterruptIfRunning) : isCancelled();
+        }
+
+        @Override
+        public boolean complete(T value) {
+            return stopTransfer() && super.complete(value);
+        }
+
+        @Override
+        public boolean completeExceptionally(Throwable failure) {
+            Objects.requireNonNull(failure, "failure");
+            return stopTransfer() && super.completeExceptionally(failure);
+        }
+
+        @Override
+        public void obtrudeValue(T value) {
+            stopTransfer();
+            super.obtrudeValue(value);
+        }
+
+        @Override
+        public void obtrudeException(Throwable failure) {
+            Objects.requireNonNull(failure, "failure");
+            stopTransfer();
+            super.obtrudeException(failure);
+        }
+
+        // These methods override Java 9+ APIs while retaining Java 8 source compatibility.
+        public CompletableFuture<T> completeAsync(Supplier<? extends T> supplier) {
+            return completeAsync(supplier, task -> CompletableFuture.runAsync(task));
+        }
+
+        public CompletableFuture<T> completeAsync(Supplier<? extends T> supplier, Executor executor) {
+            Objects.requireNonNull(supplier, "supplier");
+            Objects.requireNonNull(executor, "executor").execute(() -> {
+                if (!state.isDone() && !isDone()) {
+                    try {
+                        complete(supplier.get());
+                    } catch (Throwable failure) {
+                        completeExceptionally(failure);
+                    }
+                }
+            });
+            return this;
+        }
+    }
+
+    private static final class GcmDownloadCancellation {
+        private final CompletableFuture<Void> network = new CompletableFuture<>();
+        private GcmDownloadStorage storage;
+        private boolean interruptWorker;
+        private volatile FutureTask<Void> worker;
+        private volatile AutoCloseable sink;
+        private volatile boolean cancelled;
+
+        synchronized GcmDownloadStorage createStorage(long limit, boolean spool) throws IOException {
+            if (cancelled) {
+                return null;
+            }
+            storage = new GcmDownloadStorage(limit, spool);
+            return storage;
+        }
+
+        void trackWorker(FutureTask<Void> task, boolean interrupt) {
+            interruptWorker = interrupt;
+            worker = task;
+            if (cancelled) {
+                task.cancel(interrupt);
+            }
+        }
+
+        synchronized boolean trackSink(AutoCloseable owned) {
+            if (cancelled) {
+                // The worker closes a late SDK-owned sink in its try-with-resources block.
+                return false;
+            }
+            sink = owned;
+            return true;
+        }
+
+        void cancel() {
+            GcmDownloadStorage receiver;
+            AutoCloseable owned;
+            synchronized (this) {
+                cancelled = true;
+                receiver = storage;
+                owned = sink;
+            }
+            FutureTask<Void> task = worker;
+            if (task != null) {
+                if (interruptWorker) {
+                    // Interrupting a NIO write can run the channel's close hook on the interrupting thread.
+                    GCM_DOWNLOAD_CLEANUP.execute(() -> task.cancel(true));
+                } else {
+                    task.cancel(false);
+                }
+            }
+            if (owned != null) {
+                // Close independently: either the interrupt hook or the explicit close may block.
+                GCM_DOWNLOAD_CLEANUP.execute(() -> closeQuietly(owned));
+            }
+            network.complete(null);
+            closeQuietly(receiver);
+        }
+    }
+
+    @FunctionalInterface
+    private interface GcmDownloadProcessor<T> {
+        T process(GetObjectResult wire, GcmDownloadCancellation cancellation) throws Exception;
+    }
+
+    private <T extends AutoCloseable> void receiveGcmAsync(GetObjectRequest request, OperationOptions options,
+            boolean spool, boolean interruptWorker, GcmDownloadFuture<T> download, GcmDownloadProcessor<T> processor) {
+        validateGcmGet(request);
+        CompletableFuture<T> result = download.state;
+        GcmDownloadCancellation cancellation = download.cancellation;
+        if (cancellation == null || result.isDone()) {
+            return;
+        }
+        GcmDownloadStorage storage;
+        try {
+            long limit = spool ? (1L << 36) - 16 : Math.min(bufferSize, Integer.MAX_VALUE - 8L);
+            storage = cancellation.createStorage(limit, spool);
+        } catch (IOException failure) {
+            result.completeExceptionally(failure);
+            return;
+        }
+        if (storage == null || result.isDone()) {
+            closeQuietly(storage);
+            return;
+        }
+        try {
+            Objects.requireNonNull(request.bucket(), "request.bucket is required");
+            Objects.requireNonNull(request.key(), "request.key is required");
+            GetObjectRequest receive = request.toBuilder().dataConsumerSupplier(storage).build();
+            OperationInput input = SerdeObjectBasic.fromGetObject(receive);
+            input.opMetadata().put(AttributeKey.ASYNC_REQUEST_CANCEL, cancellation.network);
+            input.opMetadata().put(ExecuteContext.REQUIRE_ASYNC_RESPONSE_CONSUMER, Boolean.TRUE);
+            asyncClient.invokeOperationAsync(input, singleAttempt(options))
+                    .thenApply(SerdeObjectBasic::toGetObject)
                     .whenComplete((raw, failure) -> {
                         if (failure != null) {
-                            result.completeExceptionally(failure);
+                            failGcmReception(storage, result, failure);
                             return;
                         }
-                        onCancel(result, () -> closeQuietly(raw));
                         try {
-                            cryptoExecutor.execute(() -> {
-                                if (result.isDone()) {
-                                    return;
-                                }
-                                try {
-                                    GetObjectResult decrypted = decryptGcmObject(raw);
-                                    if (!result.complete(decrypted)) {
-                                        closeQuietly(decrypted);
+                            raw.close();
+                            FutureTask<Void> worker = new FutureTask<>(() -> {
+                                T value = null;
+                                try (GcmDownloadStorage receiver = storage) {
+                                    if (result.isDone()) {
+                                        return null;
                                     }
+                                    Long declared = contentLength(raw.headers());
+                                    if (declared == null || declared < 0) {
+                                        throw new IOException("GCM GetObject requires a valid Content-Length");
+                                    }
+                                    InputStream ciphertext = receiver.open(declared);
+                                    value = processor.process(raw.toBuilder().innerBody(ciphertext).build(), cancellation);
                                 } catch (Throwable error) {
+                                    closeQuietly(value);
                                     result.completeExceptionally(error);
+                                    return null;
                                 }
+                                if (!result.complete(value)) {
+                                    closeQuietly(value);
+                                }
+                                return null;
                             });
-                        } catch (RejectedExecutionException error) {
-                            closeQuietly(raw);
-                            result.completeExceptionally(error);
+                            cancellation.trackWorker(worker, interruptWorker);
+                            if (!worker.isCancelled()) {
+                                cryptoExecutor.execute(worker);
+                            }
+                        } catch (Exception error) {
+                            failGcmReception(storage, result, error);
                         }
                     });
-        });
+        } catch (RuntimeException | Error failure) {
+            failGcmReception(storage, result, failure);
+        }
+    }
+
+    private static void failGcmReception(GcmDownloadStorage storage, CompletableFuture<?> result, Throwable failure) {
+        try {
+            storage.close();
+        } catch (IOException cleanup) {
+            failure.addSuppressed(cleanup);
+        }
+        result.completeExceptionally(failure);
     }
 
     /** Starts a sequential AES-GCM multipart upload on this client. */
@@ -582,16 +858,21 @@ public final class OSSEncryptionClient implements AutoCloseable {
     }
 
     private <T> CompletableFuture<T> startAsync(Consumer<CompletableFuture<T>> start) {
-        unwrapAsync();
         CompletableFuture<T> result = new CompletableFuture<>();
+        return startAsync(result, result, start);
+    }
+
+    private <T> CompletableFuture<T> startAsync(CompletableFuture<T> exposed, CompletableFuture<T> result,
+                                                Consumer<CompletableFuture<T>> start) {
+        unwrapAsync();
         synchronized (gcmUploads) {
             if (closed) {
                 result.completeExceptionally(new IllegalStateException("Encryption client is closed"));
-                return result;
+                return exposed;
             }
-            pending.add(result);
+            pending.add(exposed);
         }
-        result.whenComplete((value, error) -> pending.remove(result));
+        exposed.whenComplete((value, error) -> pending.remove(exposed));
         try {
             cryptoExecutor.execute(() -> {
                 if (!result.isDone()) {
@@ -605,7 +886,7 @@ public final class OSSEncryptionClient implements AutoCloseable {
         } catch (RejectedExecutionException failure) {
             result.completeExceptionally(failure);
         }
-        return result;
+        return exposed;
     }
 
     private static void onCancel(CompletableFuture<?> result, Runnable cleanup) {
@@ -697,6 +978,9 @@ public final class OSSEncryptionClient implements AutoCloseable {
     }
 
     private static void closeQuietly(AutoCloseable resource) {
+        if (resource == null) {
+            return;
+        }
         try {
             resource.close();
         } catch (Exception ignored) {
@@ -807,7 +1091,18 @@ public final class OSSEncryptionClient implements AutoCloseable {
 
     private GetObjectResult getGcmObject(GetObjectRequest request, OperationOptions options) {
         validateGcmGet(request);
-        return decryptGcmObject(unwrap().getObject(request, options));
+        OSSClient client = unwrap();
+        // Use the low-level path only for built-in clients; preserve custom getObject() implementations.
+        if (!postDownloadAuthentication
+                && (client.getClass() == DefaultOSSClient.class || client.getClass() == DefaultOSSDualClient.class)) {
+            Objects.requireNonNull(request.bucket(), "request.bucket is required");
+            Objects.requireNonNull(request.key(), "request.key is required");
+            OperationInput input = SerdeObjectBasic.fromGetObject(request);
+            input.opMetadata().put(AttributeKey.RESPONSE_HEADERS_READ, Boolean.TRUE);
+            input.opMetadata().put(ExecuteContext.SKIP_RESPONSE_BODY_PREFETCH, Boolean.TRUE);
+            return decryptGcmObject(SerdeObjectBasic.toGetObject(client.invokeOperation(input, options)));
+        }
+        return decryptGcmObject(client.getObject(request, options));
     }
 
     private static void validateGcmGet(GetObjectRequest request) {
@@ -819,17 +1114,27 @@ public final class OSSEncryptionClient implements AutoCloseable {
     }
 
     private GetObjectResult decryptGcmObject(GetObjectResult result) {
+        return decryptGcmObject(result, postDownloadAuthentication);
+    }
+
+    private GetObjectResult decryptGcmObject(GetObjectResult result, boolean post) {
         InputStream stream = result.body();
-        try (InputStream bufferedBody = delayedAuthentication ? null : stream) {
+        boolean bodyConsumed = false;
+        try {
             Map<String, String> headers = result.headers();
             if (result.statusCode() == 206 || result.contentRange() != null) {
                 throw new UnsupportedOperationException("GCM GetObject does not support partial responses");
             }
+            if (headers.containsKey(CryptoHeaders.X_OSS_META_CRYPTO_FORMAT)
+                    || headers.containsKey(CryptoHeaders.X_OSS_META_CRYPTO_TAG)
+                    || headers.containsKey(CryptoHeaders.X_OSS_META_CRYPTO_MESSAGE_ID)
+                    || headers.containsKey(CryptoHeaders.X_OSS_META_CRYPTO_KEY_COMMITMENT)) {
+                throw new IllegalArgumentException("Unsupported GCM envelope metadata; use a format suffix and a tail tag");
+            }
             Envelope envelope = Envelope.fromHeaders(headers);
             String format = envelope.format();
-            boolean committed = CryptoHeaders.GCM_COMMIT_V1.equals(format);
-            boolean tail = committed || CryptoHeaders.GCM_TAIL_V1.equals(format);
-            if (!tail && (format != null || headers.containsKey(CryptoHeaders.X_OSS_META_CRYPTO_FORMAT))) {
+            boolean committed = CryptoHeaders.GCM_COMMIT_V2.equals(format);
+            if (!committed && !CryptoHeaders.GCM_TAIL_V1.equals(format)) {
                 throw new IllegalArgumentException("Unknown GCM envelope format: " + format);
             }
             if (gcmCommitment && !committed) {
@@ -846,81 +1151,73 @@ public final class OSSEncryptionClient implements AutoCloseable {
             if (!Objects.equals(metadata.wrapAlgorithm(), envelope.wrapAlg())) {
                 throw new UnsupportedOperationException("Object key wrap algorithm does not match the configured MasterCipher");
             }
-            if (!committed && (envelope.messageId() != null || envelope.keyCommitment() != null)) {
-                throw new IllegalArgumentException("Unexpected GCM key commitment metadata for a non-committing envelope");
-            }
-            byte[] detachedTag = null;
-            if (tail) {
-                if (headers.containsKey(CryptoHeaders.X_OSS_META_CRYPTO_TAG)) {
-                    throw new IllegalArgumentException("Conflicting GCM authentication tag metadata");
-                }
-            } else {
-                if (headers.containsKey(CryptoHeaders.X_OSS_META_CRYPTO_PART_SIZE)) {
-                    throw new IllegalArgumentException("Legacy GCM format does not support multipart envelopes");
-                }
-                detachedTag = Base64Utils.decodeString(envelope.authenticationTag());
-                if (detachedTag == null || detachedTag.length != GcmCryptoScheme.GCM_TAG_LENGTH) {
-                    throw new IllegalArgumentException("GCM requires a 16-byte authentication tag in the envelope");
-                }
-            }
-            int tagInBody = tail ? GcmCryptoScheme.GCM_TAG_LENGTH : 0;
             Long wireLength = contentLength(headers);
             if (wireLength == null) {
-                throw new IllegalArgumentException((delayedAuthentication ? "Streaming" : "Buffered")
-                        + " GCM GetObject requires Content-Length");
+                throw new IllegalArgumentException("GCM GetObject requires Content-Length");
             }
-            if (!delayedAuthentication && wireLength > bufferSize) {
+            if (!post && wireLength > bufferSize) {
                 int mib = 1024 * 1024;
                 String size = bufferSize % mib == 0 ? (bufferSize / mib) + " MiB" : bufferSize + " bytes";
                 throw new UnsupportedOperationException("GCM GetObject exceeds the configured buffer size of "
                         + size + "; use setBufferSize to change it");
             }
-            if (wireLength < tagInBody) {
+            if (wireLength < GcmCryptoScheme.GCM_TAG_LENGTH) {
                 throw new IllegalArgumentException("GCM response body is too short");
             }
-            long plaintextLength = wireLength - tagInBody;
+            long plaintextLength = wireLength - GcmCryptoScheme.GCM_TAG_LENGTH;
             if (stream == null) {
                 throw new IllegalStateException("Missing GCM response body");
             }
             if (plaintextLength > (1L << 36) - 32) {
                 throw new IllegalArgumentException("Invalid GCM response length");
             }
-            int detachedTagLength = detachedTag == null ? 0 : detachedTag.length;
-            if (!delayedAuthentication && wireLength > Integer.MAX_VALUE - 8L - detachedTagLength) {
+            if (!post && wireLength > Integer.MAX_VALUE - 8L) {
                 throw new UnsupportedOperationException("GCM GetObject exceeds the Java array capacity for buffered decryption");
             }
             GcmContentCipher cipher = null;
-            if (committed || delayedAuthentication) {
+            if (committed || post) {
                 validateGcmPlaintextLength(envelope, plaintextLength);
                 cipher = (GcmContentCipher) cipherBuilder.fromEnvelope(envelope);
             }
-            if (delayedAuthentication) {
-                return withGcmBody(result, plaintextLength, cipher.openDelayedDownload(stream, wireLength, detachedTag));
+            if (post) {
+                return withGcmBody(result, plaintextLength, cipher.openPostDownload(stream, plaintextLength));
             }
-            byte[] ciphertext = readGcmBody(bufferedBody, wireLength.intValue());
+            byte[] ciphertext = readGcmBody(stream, wireLength.intValue());
+            bodyConsumed = true;
+            stream.close();
             if (cipher == null) {
                 validateGcmPlaintextLength(envelope, plaintextLength);
                 cipher = (GcmContentCipher) cipherBuilder.fromEnvelope(envelope);
             }
-            byte[] input = ciphertext;
-            if (detachedTag != null) {
-                input = Arrays.copyOf(ciphertext, ciphertext.length + detachedTag.length);
-                System.arraycopy(detachedTag, 0, input, ciphertext.length, detachedTag.length);
-            }
             // Verify the tag before returning any plaintext to the caller.
-            byte[] plaintext = cipher.decryptBytes(input);
+            byte[] plaintext = cipher.decryptBytes(ciphertext);
             if (plaintext.length != plaintextLength) {
                 throw new IllegalStateException("Unexpected GCM plaintext length");
             }
             return withGcmBody(result, plaintextLength, new ByteArrayInputStream(plaintext));
         } catch (RuntimeException | Error failure) {
-            try (InputStream abandoned = delayedAuthentication ? stream : null) {
-                throw failure;
-            } catch (IOException closeFailure) {
-                throw new UncheckedIOException(closeFailure);
+            if (!bodyConsumed) {
+                abandonGcmBody(stream, failure);
             }
-        } catch (IOException e) {
-            throw new UncheckedIOException("Unable to read the GCM download body", e);
+            throw failure;
+        } catch (IOException failure) {
+            if (!bodyConsumed) {
+                abandonGcmBody(stream, failure);
+            }
+            throw new UncheckedIOException("Unable to read the GCM download body", failure);
+        }
+    }
+
+    private static void abandonGcmBody(InputStream stream, Throwable failure) {
+        // Abort before close() so it does not drain the remaining response to reuse the connection.
+        try (InputStream abandoned = stream) {
+            if (abandoned instanceof Abortable) {
+                ((Abortable) abandoned).abort();
+            }
+        } catch (Exception cleanup) {
+            if (cleanup != failure) {
+                failure.addSuppressed(cleanup);
+            }
         }
     }
 

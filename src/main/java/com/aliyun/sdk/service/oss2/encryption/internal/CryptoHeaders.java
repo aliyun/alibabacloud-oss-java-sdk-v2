@@ -8,7 +8,7 @@ public interface CryptoHeaders {
     String CRYPTO_FORMAT = "client-side-encryption-format";
     char GCM_FORMAT_SEPARATOR = ',';
     String GCM_TAIL_V1 = "gcm-tail-v1";
-    String GCM_COMMIT_V1 = "gcm-commit-v1";
+    String GCM_COMMIT_V2 = "gcm-commit-v2";
     String GCM_COMMIT_CEK_ALG = "AES-256-GCM-HKDF-SHA512-COMMIT-KEY";
     String CRYPTO_MESSAGE_ID = "client-side-encryption-message-id";
     String CRYPTO_KEY_COMMITMENT = "client-side-encryption-key-commitment";

@@ -16,7 +16,6 @@ public final class Envelope {
     private final String matDesc;
     private final String wrapAlg;
     private final String cekAlg;
-    private final String authenticationTag;
     private final String format;
     private final String messageId;
     private final String keyCommitment;
@@ -29,7 +28,6 @@ public final class Envelope {
         this.matDesc = builder.matDesc;
         this.wrapAlg = builder.wrapAlg;
         this.cekAlg = builder.cekAlg;
-        this.authenticationTag = builder.authenticationTag;
         this.format = builder.format;
         this.messageId = builder.messageId;
         this.keyCommitment = builder.keyCommitment;
@@ -55,10 +53,6 @@ public final class Envelope {
 
     public String cekAlg() {
         return cekAlg;
-    }
-
-    public String authenticationTag() {
-        return authenticationTag;
     }
 
     public String format() {
@@ -94,12 +88,9 @@ public final class Envelope {
         String b64Key = headers.get(CryptoHeaders.X_OSS_META_CRYPTO_KEY);
         String b64IV = headers.get(CryptoHeaders.X_OSS_META_CRYPTO_IV);
         String cekAlg = headers.get(CryptoHeaders.X_OSS_META_CRYPTO_CEK_ALG);
-        String format = headers.get(CryptoHeaders.X_OSS_META_CRYPTO_FORMAT);
+        String format = null;
         int separator = cekAlg == null ? -1 : cekAlg.indexOf(CryptoHeaders.GCM_FORMAT_SEPARATOR);
         if (separator >= 0) {
-            if (headers.containsKey(CryptoHeaders.X_OSS_META_CRYPTO_FORMAT)) {
-                throw new IllegalArgumentException("Conflicting GCM envelope format metadata");
-            }
             if (separator == 0 || separator == cekAlg.length() - 1
                     || cekAlg.indexOf(CryptoHeaders.GCM_FORMAT_SEPARATOR, separator + 1) >= 0) {
                 throw new IllegalArgumentException("Invalid GCM algorithm and format metadata");
@@ -107,7 +98,20 @@ public final class Envelope {
             format = cekAlg.substring(separator + 1);
             cekAlg = cekAlg.substring(0, separator);
         }
-        if (b64Key == null || (b64IV == null && !CryptoHeaders.GCM_COMMIT_V1.equals(format))) {
+        String messageId = null;
+        String commitment = null;
+        boolean committed = CryptoHeaders.GCM_COMMIT_V2.equals(format);
+        if (committed) {
+            int split = b64IV == null ? -1 : b64IV.indexOf(CryptoHeaders.GCM_FORMAT_SEPARATOR);
+            if (split <= 0 || split == b64IV.length() - 1
+                    || b64IV.indexOf(CryptoHeaders.GCM_FORMAT_SEPARATOR, split + 1) >= 0) {
+                throw new IllegalArgumentException("GCM key commitment start must contain a message ID and a commitment");
+            }
+            messageId = b64IV.substring(0, split);
+            commitment = b64IV.substring(split + 1);
+            b64IV = null;
+        }
+        if (b64Key == null || (b64IV == null && !committed)) {
             throw new RuntimeException("Encrypted CEK or IV not found in response headers");
         }
 
@@ -121,10 +125,8 @@ public final class Envelope {
                 .iv(b64IV)
                 .wrapAlg(wrapAlg)
                 .cekAlg(cekAlg)
-                .authenticationTag(headers.get(CryptoHeaders.X_OSS_META_CRYPTO_TAG))
                 .format(format)
-                .commitment(headers.get(CryptoHeaders.X_OSS_META_CRYPTO_MESSAGE_ID),
-                        headers.get(CryptoHeaders.X_OSS_META_CRYPTO_KEY_COMMITMENT))
+                .commitment(messageId, commitment)
                 .matDesc(headers.get(CryptoHeaders.X_OSS_META_CRYPTO_MATDESC))
                 .unencryptedMD5(headers.get(CryptoHeaders.X_OSS_META_CRYPTO_UNENCRYPTION_CONTENT_MD5))
                 .unencryptedContentLength(headers.get(CryptoHeaders.X_OSS_META_CRYPTO_UNENCRYPTION_CONTENT_LENGTH))
@@ -141,7 +143,6 @@ public final class Envelope {
         private String matDesc;
         private String wrapAlg;
         private String cekAlg;
-        private String authenticationTag;
         private String format;
         private String messageId;
         private String keyCommitment;
@@ -172,11 +173,6 @@ public final class Envelope {
 
         public Builder cekAlg(String value) {
             this.cekAlg = value;
-            return this;
-        }
-
-        public Builder authenticationTag(String value) {
-            this.authenticationTag = value;
             return this;
         }
 
