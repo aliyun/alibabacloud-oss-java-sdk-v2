@@ -195,7 +195,8 @@ GCM 为每个对象生成独立的数据密钥和 96 位随机 nonce。新对象
 
 - **上传：**`putObject` 流式处理已知长度的正文，不整对象缓冲，不接受调用方提供的 `Content-MD5`。空对象使用 `putObject`；超过单次 PUT 长度限制时，请使用分片上传。分片初始化时填写明文的 `csePartSize` 和 `cseDataSize`，在同一个客户端实例中将返回的 `CSEContext` 传给 `uploadPart`，从第 1 片开始顺序上传。非末片须按 16 字节对齐，只有末片附加标签；完成时提交每片成功回执中的片号和 ETag。上传不受 64 MiB 下载限制，仍须遵守 OSS 接口和 GCM 长度限制。
 - **失败处理：**GCM 请求体不可重放。分片开始后失败须中止并重新发起；完成结果不确定时，先查询服务端对象状态。暂不提供自动分片或跨进程续传。
-- **下载：**GCM GET 要求返回完整对象和 `Content-Length`，不支持 Range、部分对象读取或服务端内容处理。读取 CTR 对象请使用 CTR 配置。
+- **下载：**需要正文认证的 GCM GET 要求返回完整对象和 `Content-Length`，不支持服务端内容处理或 `partNumber`。读取 CTR 对象请使用 CTR 配置。
+- **同步 Range GET（显式开启）：**普通 GCM 和承诺 GCM 都可配置 `enableUnauthenticatedGcmRangeReads(true)`，再通过 `GetObjectRequest.range("bytes=10-20")` 或 `range("bytes=10-")` 指定单段范围。不支持后缀或多段范围。范围按明文字节计算；`body()`、`Content-Length` 和 `Content-Range` 均不包含 16 字节尾标签。终点超出末尾时截断，起点到达或超出末尾时拒绝。**返回的明文未经正文认证，没有 `verify()` 方法。** 承诺格式仍校验密钥承诺。该选项不能与事后认证同时启用，不影响整对象认证，也不会开启异步 Range GET。
 
 GCM 示例运行时需要 Bouncy Castle（`org.bouncycastle:bcprov-jdk18on`），`samples/pom.xml` 已声明该依赖。如果手工配置 Java 类路径，请将对应的 JAR 加入类路径。
 

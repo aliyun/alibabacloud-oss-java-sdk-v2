@@ -79,9 +79,6 @@ public class TransportExecuteMiddleware implements ExecuteMiddleware {
         RequestContext ctx = RequestContext.empty();
         if (context.responseHeadersRead != null) {
             ctx.put(RequestContext.Key.HTTP_COMPLETION_OPTION, RequestContext.HttpCompletionOption.ResponseHeadersRead);
-            if (context.skipResponseBodyPrefetch) {
-                ctx.put(ExecuteContext.SKIP_RESPONSE_BODY_PREFETCH_CONTEXT_KEY, Boolean.TRUE);
-            }
         }
 
         if (context.dataConsumerSupplier != null) {

@@ -18,6 +18,7 @@ public final class EncryptionConfiguration {
     private final ContentEncryptionAlgorithm algorithm;
     private final long bufferSize;
     private final boolean postDownloadAuthentication;
+    private final boolean unauthenticatedGcmRangeReads;
 
     private EncryptionConfiguration(Builder builder) {
         this.masterCipher = Objects.requireNonNull(builder.masterCipher, "masterCipher must not be null");
@@ -25,6 +26,10 @@ public final class EncryptionConfiguration {
         this.algorithm = builder.algorithm;
         this.bufferSize = builder.bufferSize;
         this.postDownloadAuthentication = builder.postDownloadAuthentication;
+        this.unauthenticatedGcmRangeReads = builder.unauthenticatedGcmRangeReads;
+        if (postDownloadAuthentication && unauthenticatedGcmRangeReads) {
+            throw new IllegalArgumentException("Post-download authentication and unauthenticated GCM range reads cannot both be enabled");
+        }
     }
 
     public MasterCipher masterCipher() {
@@ -58,6 +63,11 @@ public final class EncryptionConfiguration {
         return postDownloadAuthentication;
     }
 
+    /** Returns whether synchronous GCM range reads may expose plaintext without authenticating it. */
+    public boolean unauthenticatedGcmRangeReads() {
+        return unauthenticatedGcmRangeReads;
+    }
+
     public static Builder newBuilder() {
         return new Builder();
     }
@@ -68,6 +78,19 @@ public final class EncryptionConfiguration {
         private ContentEncryptionAlgorithm algorithm = ContentEncryptionAlgorithm.AES_CTR;
         private long bufferSize = DEFAULT_BUFFER_SIZE_BYTES;
         private boolean postDownloadAuthentication;
+        private boolean unauthenticatedGcmRangeReads;
+
+        /**
+         * Allows single-range synchronous GCM GetObject requests without authenticating the returned content.
+         * Disabled by default. A range read cannot verify the whole-object tag, and tampering with the
+         * ciphertext can change the returned plaintext without detection. Key commitment is still checked
+         * for committing objects. Full-object downloads are still authenticated. This option cannot be
+         * combined with {@link #enablePostDownloadAuthentication(boolean)}.
+         */
+        public Builder enableUnauthenticatedGcmRangeReads(boolean enabled) {
+            this.unauthenticatedGcmRangeReads = enabled;
+            return this;
+        }
 
         /** Enables explicit verification after a synchronous GCM download. */
         public Builder enablePostDownloadAuthentication(boolean enabled) {
@@ -86,7 +109,7 @@ public final class EncryptionConfiguration {
         }
 
         /**
-         * Selects the content encryption algorithm. GCM downloads require the entire object and a valid GCM envelope.
+         * Selects the content encryption algorithm. GCM downloads require a valid GCM envelope.
          */
         public Builder algorithm(ContentEncryptionAlgorithm value) {
             this.algorithm = Objects.requireNonNull(value, "algorithm must not be null");

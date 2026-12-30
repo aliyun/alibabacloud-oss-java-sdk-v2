@@ -1,6 +1,5 @@
 package com.aliyun.sdk.service.oss2.transport.apache5client;
 
-import com.aliyun.sdk.service.oss2.internal.ExecuteContext;
 import com.aliyun.sdk.service.oss2.transport.*;
 import org.apache.hc.client5.http.classic.methods.HttpUriRequestBase;
 import org.apache.hc.client5.http.config.RequestConfig;
@@ -80,7 +79,7 @@ public class Apache5HttpClient implements HttpClient, AutoCloseable {
                     .headers(fromHttpHeaders(httpResponse.getHeaders()));
 
             if (httpResponse.getEntity() != null) {
-                if (determineReturnBytes(httpResponse, context)) {
+                if (determineReturnBytes(httpResponse)) {
                     respBuilder.body(BinaryData.fromBytes(EntityUtils.toByteArray(httpResponse.getEntity())));
                 } else {
                     // cast to Abortable stream, abort() cancels the request
@@ -207,14 +206,11 @@ public class Apache5HttpClient implements HttpClient, AutoCloseable {
         return h;
     }
 
-    private static boolean determineReturnBytes(CloseableHttpResponse response, RequestContext context) {
+    private static boolean determineReturnBytes(CloseableHttpResponse response) {
         // status code
         int statusCode = response.getCode();
         if (statusCode >= 300 || statusCode == 203) {
             return true;
-        }
-        if (Boolean.TRUE.equals(context.get(ExecuteContext.SKIP_RESPONSE_BODY_PREFETCH_CONTEXT_KEY))) {
-            return false;
         }
 
         // size

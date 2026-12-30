@@ -13,6 +13,7 @@ import java.security.Provider;
 public class GcmCryptoScheme extends CryptoScheme {
     public static final int GCM_IV_LENGTH = 12; // 96 bits recommended for GCM
     public static final int GCM_TAG_LENGTH = 16; // 128 bits authentication tag
+    public static final long MAX_PLAINTEXT_LENGTH = (1L << 36) - 32;
 
     @Override
     public String getKeyGeneratorAlgorithm() {

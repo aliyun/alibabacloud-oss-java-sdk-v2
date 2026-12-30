@@ -647,7 +647,7 @@ public class OSSEncryptionClientTest {
 
     @ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({"1024, false", "65536, false", "1024, true", "65536, true"})
-    void syncGcmRejectsOversizedApacheResponseBeforeBodyArrives(int size, boolean apache4) throws Exception {
+    void syncGcmRejectsOversizedApacheResponse(int size, boolean apache4) throws Exception {
         MasterCipher master = testRsaMasterCipher();
         byte[] plaintext = new byte[size];
         new Random(42).nextBytes(plaintext);
@@ -666,6 +666,18 @@ public class OSSEncryptionClientTest {
                         exchange.getResponseHeaders().set(key, value);
                     }
                 });
+                String range = exchange.getRequestHeaders().getFirst("Range");
+                if (range != null) {
+                    if (!range.equals("bytes=16-")
+                            || !"standard".equals(exchange.getRequestHeaders().getFirst("x-oss-range-behavior"))) {
+                        exchange.sendResponseHeaders(400, -1);
+                        return;
+                    }
+                    exchange.getResponseHeaders().set("Content-Range", "bytes 16-" + (stored.body.length - 1) + "/" + stored.body.length);
+                    exchange.sendResponseHeaders(206, stored.body.length - 16);
+                    exchange.getResponseBody().write(stored.body, 16, stored.body.length - 16);
+                    return;
+                }
                 exchange.sendResponseHeaders(200, stored.body.length);
                 if (exchange.getRequestURI().getPath().endsWith("/slow")) {
                     headersSent.countDown();
@@ -686,14 +698,19 @@ public class OSSEncryptionClientTest {
         try (Apache4HttpClient transport = apache4 ? Apache4HttpClient.createDefault() : null;
              OSSEncryptionClient bounded = syncGcmLocalClient(endpoint, master, stored.body.length - 1L, transport);
              OSSEncryptionClient exact = syncGcmLocalClient(endpoint, master, stored.body.length, transport)) {
-            try {
-                CompletableFuture<Void> rejected = CompletableFuture.runAsync(() ->
-                        assertThatThrownBy(() -> bounded.getObject(get.toBuilder().key("slow").build()))
-                                .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("configured buffer size"));
-                assertThat(headersSent.await(5, TimeUnit.SECONDS)).isTrue();
-                rejected.get(5, TimeUnit.SECONDS);
-            } finally {
-                sendBody.countDown();
+            if (size > 32768) {
+                try {
+                    CompletableFuture<Void> rejected = CompletableFuture.runAsync(() ->
+                            assertThatThrownBy(() -> bounded.getObject(get.toBuilder().key("slow").build()))
+                                    .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("configured buffer size"));
+                    assertThat(headersSent.await(5, TimeUnit.SECONDS)).isTrue();
+                    rejected.get(5, TimeUnit.SECONDS);
+                } finally {
+                    sendBody.countDown();
+                }
+            } else {
+                assertThatThrownBy(() -> bounded.getObject(get))
+                        .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("configured buffer size");
             }
             try (GetObjectResult result = exact.getObject(get)) {
                 assertThat(readBytes(result.body())).isEqualTo(plaintext);
@@ -701,10 +718,165 @@ public class OSSEncryptionClientTest {
             try (GetObjectResult result = exact.unwrap().getObject(get)) {
                 assertThat(readBytes(result.body())).isEqualTo(stored.body);
             }
+            try (GetObjectResult result = exact.getObject(get.toBuilder().range("bytes=17-").build())) {
+                assertThat(result.statusCode()).isEqualTo(206);
+                assertThat(result.contentLength()).isEqualTo(size - 17L);
+                assertThat(result.contentRange()).isEqualTo("bytes 17-" + (size - 1) + "/" + size);
+                assertThat(readBytes(result.body())).isEqualTo(Arrays.copyOfRange(plaintext, 17, size));
+            }
         } finally {
             sendBody.countDown();
             server.stop(0);
         }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = ContentEncryptionAlgorithm.class, names = {"AES_GCM", "AES_GCM_WITH_KEY_COMMITMENT"})
+    void gcmRangeReturnsOnlyRequestedPlaintext(ContentEncryptionAlgorithm algorithm) throws Exception {
+        byte[] plaintext = new byte[17003];
+        new Random(42).nextBytes(plaintext);
+        try (OSSEncryptionClient client = gcmRangeClient(stubClient, algorithm)) {
+            client.putObject(PutObjectRequest.newBuilder().bucket("b").key("gcm")
+                    .body(BinaryData.fromBytes(plaintext)).build());
+            StubOSSClient.StoredObject stored = stubClient.getStored("b", "gcm");
+            stored.body[stored.body.length - 1] ^= 1;
+            for (String[] bounds : new String[][]{
+                    {"0-0", "0", "0"}, {"15-36", "15", "36"}, {"4111-13509", "4111", "13509"},
+                    {"17002-", "17002", "17002"}, {"17001-999999", "17001", "17002"}, {"0-", "0", "17002"}}) {
+                int start = Integer.parseInt(bounds[1]);
+                int end = Integer.parseInt(bounds[2]);
+                try (GetObjectResult result = client.getObject(gcmGetRequest().toBuilder().range("bytes=" + bounds[0]).build())) {
+                    assertThat(result.statusCode()).isEqualTo(206);
+                    assertThat(result.contentLength()).isEqualTo(end - start + 1L);
+                    assertThat(result.contentRange()).isEqualTo("bytes " + start + "-" + end + "/" + plaintext.length);
+                    assertThat(result.body()).isNotInstanceOf(VerifiableInputStream.class);
+                    assertThat(result.body().read()).isEqualTo(plaintext[start] & 0xff);
+                    assertThat(readBytes(result.body())).isEqualTo(Arrays.copyOfRange(plaintext, start + 1, end + 1));
+                }
+            }
+            assertThatThrownBy(() -> client.getObject(gcmGetRequest())).hasMessageContaining("GCM authentication failed");
+            assertThatThrownBy(() -> client.getObject(gcmGetRequest().toBuilder().range("bytes=17003-").build()))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("beyond the end");
+            if (algorithm == ContentEncryptionAlgorithm.AES_GCM_WITH_KEY_COMMITMENT) {
+                String[] fields = commitmentStart(stored.headers);
+                byte[] commitment = Base64.getDecoder().decode(fields[1]);
+                commitment[0] ^= 1;
+                stored.headers.put(CryptoHeaders.X_OSS_META_CRYPTO_IV,
+                        fields[0] + "," + Base64.getEncoder().encodeToString(commitment));
+                assertThatThrownBy(() -> client.getObject(gcmGetRequest().toBuilder().range("bytes=15-36").build()))
+                        .hasMessageContaining("key commitment validation failed");
+            }
+        }
+    }
+
+    @Test
+    void gcmRangeReadsLazilyAndDoesNotConsumeTheTag() throws Exception {
+        byte[] plaintext = new byte[45];
+        new Random(42).nextBytes(plaintext);
+        try (OSSEncryptionClient writer = gcmClient(testRsaMasterCipher())) {
+            writer.putObject(PutObjectRequest.newBuilder().bucket("b").key("gcm")
+                    .body(BinaryData.fromBytes(plaintext)).build());
+        }
+        StubOSSClient.StoredObject stored = stubClient.getStored("b", "gcm");
+        ByteArrayInputStream wireBody = new ByteArrayInputStream(Arrays.copyOfRange(stored.body, 16, stored.body.length));
+        AtomicInteger aborts = new AtomicInteger();
+        OSSClient transport = new StubOSSClient() {
+            @Override
+            public GetObjectResult getObject(GetObjectRequest request, OperationOptions options) {
+                assertThat(request.range()).isEqualTo("bytes=16-");
+                assertThat(request.headers()).containsEntry("x-oss-range-behavior", "standard");
+                return stubClient.getObject(request, options).toBuilder().innerBody(
+                        com.aliyun.sdk.service.oss2.transport.AbortableInputStream.create(wireBody, aborts::incrementAndGet)).build();
+            }
+        };
+        GetObjectRequest request = gcmGetRequest().toBuilder().header("rAnGe", "bytes=17-").build();
+        try (OSSEncryptionClient client = gcmRangeClient(transport, ContentEncryptionAlgorithm.AES_GCM);
+             GetObjectResult result = client.getObject(request)) {
+            assertThat(wireBody.available()).isEqualTo(stored.body.length - 16);
+            assertThat(result.body().read(new byte[0])).isZero();
+            assertThat(wireBody.available()).isEqualTo(stored.body.length - 16);
+            assertThat(readBytes(result.body())).isEqualTo(Arrays.copyOfRange(plaintext, 17, 45));
+            assertThat(wireBody.available()).isEqualTo(16);
+            assertThat(request.range()).isEqualTo("bytes=17-");
+        }
+        assertThat(aborts.get()).isEqualTo(1);
+    }
+
+    @Test
+    void gcmRangeRejectsInvalidResponsesAndTruncation() throws Exception {
+        try (OSSEncryptionClient writer = gcmClient(testRsaMasterCipher())) {
+            writer.putObject(PutObjectRequest.newBuilder().bucket("b").key("gcm")
+                    .body(BinaryData.fromBytes(new byte[64])).build());
+        }
+        GetObjectRequest request = gcmGetRequest().toBuilder().range("bytes=17-30").build();
+        for (String error : Arrays.asList("status", "range", "length", "total", "metadata", "truncated")) {
+            List<String> cleanup = new ArrayList<>();
+            OSSClient transport = new StubOSSClient() {
+                @Override
+                public GetObjectResult getObject(GetObjectRequest adjusted, OperationOptions options) {
+                    assertThat(adjusted.range()).isEqualTo("bytes=16-30");
+                    GetObjectResult original = stubClient.getObject(adjusted, options);
+                    Map<String, String> headers = original.headers();
+                    GetObjectResult.Builder builder = original.toBuilder();
+                    if (error.equals("status")) {
+                        builder.statusCode(200);
+                    } else if (error.equals("range")) {
+                        headers.put("Content-Range", "bytes 17-30/80");
+                    } else if (error.equals("length")) {
+                        headers.put("Content-Length", "14");
+                    } else if (error.equals("total")) {
+                        headers.put("Content-Range", "bytes 16-30/81");
+                    } else if (error.equals("metadata")) {
+                        headers.remove(CryptoHeaders.X_OSS_META_CRYPTO_UNENCRYPTION_CONTENT_LENGTH);
+                    }
+                    return builder.innerBody(com.aliyun.sdk.service.oss2.transport.AbortableInputStream.create(
+                            new ByteArrayInputStream(new byte[14]) {
+                                @Override
+                                public void close() {
+                                    cleanup.add("close");
+                                }
+                            }, () -> cleanup.add("abort"))).build();
+                }
+            };
+            try (OSSEncryptionClient client = gcmRangeClient(transport, ContentEncryptionAlgorithm.AES_GCM)) {
+                if (error.equals("truncated")) {
+                    try (GetObjectResult result = client.getObject(request)) {
+                        assertThatThrownBy(() -> result.body().read()).isInstanceOf(EOFException.class);
+                    }
+                } else {
+                    assertThatThrownBy(() -> client.getObject(request)).as(error).isInstanceOf(IllegalArgumentException.class);
+                }
+            }
+            assertThat(cleanup).as(error).containsExactly("abort", "close");
+        }
+    }
+
+    @Test
+    void gcmRangeIsOptInForSynchronousGetOnly() throws Exception {
+        MasterCipher master = testRsaMasterCipher();
+        GetObjectRequest request = gcmGetRequest().toBuilder().range("bytes=1-").build();
+        try (OSSEncryptionClient post = postDownloadGcmClient(master, ContentEncryptionAlgorithm.AES_GCM);
+             OSSEncryptionClient optIn = gcmRangeClient(stubClient, ContentEncryptionAlgorithm.AES_GCM);
+             OSSEncryptionClient async = OSSEncryptionClient.forAsync(OSSAsyncClient.newBuilder().region("cn-hangzhou")
+                     .credentialsProvider(new StaticCredentialsProvider("ak", "sk")).build(),
+                     EncryptionConfiguration.newBuilder().masterCipher(master).algorithm(ContentEncryptionAlgorithm.AES_GCM)
+                             .enableUnauthenticatedGcmRangeReads(true).build())) {
+            assertThatThrownBy(() -> post.getObject(request)).isInstanceOf(UnsupportedOperationException.class);
+            assertThatThrownBy(() -> async.getObjectAsync(request).get(5, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(UnsupportedOperationException.class);
+            for (String invalid : Arrays.asList("bytes=-5", "bytes=0-1,3-4", "bytes=3-1", "bytes=3--1", "bytes=68719476704-")) {
+                assertThatThrownBy(() -> optIn.getObject(request.toBuilder().range(invalid).build()))
+                        .as(invalid).isInstanceOf(IllegalArgumentException.class);
+            }
+        }
+        assertThatThrownBy(() -> EncryptionConfiguration.newBuilder().masterCipher(master)
+                .algorithm(ContentEncryptionAlgorithm.AES_GCM).enableUnauthenticatedGcmRangeReads(true)
+                .enablePostDownloadAuthentication(true).build()).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private OSSEncryptionClient gcmRangeClient(OSSClient inner, ContentEncryptionAlgorithm algorithm) {
+        return new OSSEncryptionClient(inner, EncryptionConfiguration.newBuilder().masterCipher(testRsaMasterCipher())
+                .algorithm(algorithm).enableUnauthenticatedGcmRangeReads(true).build());
     }
 
     private static OSSEncryptionClient syncGcmLocalClient(String endpoint, MasterCipher master, long limit,
@@ -715,7 +887,8 @@ public class OSSEncryptionClientTest {
             builder.httpClient(transport);
         }
         return new OSSEncryptionClient(builder.build(), EncryptionConfiguration.newBuilder()
-                .algorithm(ContentEncryptionAlgorithm.AES_GCM).masterCipher(master).setBufferSize(limit).build());
+                .algorithm(ContentEncryptionAlgorithm.AES_GCM).masterCipher(master).setBufferSize(limit)
+                .enableUnauthenticatedGcmRangeReads(true).build());
     }
 
     @Test
@@ -2025,22 +2198,25 @@ public class OSSEncryptionClientTest {
             respHeaders.put("Content-Length", String.valueOf(body.length));
 
             // Handle range
+            int status = 200;
             if (request.range() != null) {
                 String range = request.range();
                 if (range.startsWith("bytes=")) {
                     String rangeSpec = range.substring(6);
                     String[] parts = rangeSpec.split("-", 2);
                     int start = parts[0].isEmpty() ? 0 : Integer.parseInt(parts[0]);
-                    int end = parts[1].isEmpty() ? body.length - 1 : Integer.parseInt(parts[1]);
+                    int end = parts[1].isEmpty() ? body.length - 1
+                            : (int) Math.min(body.length - 1, Long.parseLong(parts[1]));
                     body = Arrays.copyOfRange(body, start, end + 1);
                     respHeaders.put("Content-Length", String.valueOf(body.length));
                     respHeaders.put("Content-Range",
                             "bytes " + start + "-" + end + "/" + obj.body.length);
+                    status = 206;
                 }
             }
 
             return GetObjectResult.newBuilder()
-                    .statusCode(200)
+                    .statusCode(status)
                     .headers(respHeaders)
                     .innerBody(new ByteArrayInputStream(body))
                     .build();

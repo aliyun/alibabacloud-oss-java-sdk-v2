@@ -6,13 +6,18 @@ import com.aliyun.sdk.service.oss2.encryption.VerifiableInputStream;
 import com.aliyun.sdk.service.oss2.encryption.crypto.CryptoCipher;
 import com.aliyun.sdk.service.oss2.encryption.crypto.CryptoScheme;
 import com.aliyun.sdk.service.oss2.encryption.crypto.GcmCryptoScheme;
+import com.aliyun.sdk.service.oss2.transport.Abortable;
 
 import javax.crypto.BadPaddingException;
 import javax.crypto.Cipher;
 import javax.crypto.IllegalBlockSizeException;
 import javax.crypto.SecretKey;
+import javax.crypto.spec.IvParameterSpec;
+import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
+import java.security.GeneralSecurityException;
 import java.security.Provider;
 import java.util.Arrays;
 import java.util.Map;
@@ -132,18 +137,149 @@ public final class GcmContentCipher implements ContentCipher {
     public VerifiableInputStream openPostDownload(
             InputStream input, long plaintextLength) {
         claim(Cipher.DECRYPT_MODE);
+        return new PostAuthenticationStream(input, newPayloadCipher(0), newCipher(Cipher.ENCRYPT_MODE),
+                plaintextLength);
+    }
+
+    public InputStream openUnauthenticatedRange(InputStream input, long alignedStart, int prefix,
+                                                long length, boolean unreadTag) {
+        int blockSize = CryptoScheme.BLOCK_SIZE;
+        if (alignedStart < 0 || alignedStart % blockSize != 0 || prefix < 0 || prefix >= blockSize
+                || length <= 0 || alignedStart > GcmCryptoScheme.MAX_PLAINTEXT_LENGTH - prefix
+                || length > GcmCryptoScheme.MAX_PLAINTEXT_LENGTH - alignedStart - prefix) {
+            throw new IllegalArgumentException("Invalid GCM payload offsets");
+        }
+        claim(Cipher.DECRYPT_MODE);
+        return new RangeStream(input, newPayloadCipher(alignedStart / blockSize), prefix, length, unreadTag);
+    }
+
+    private Cipher newPayloadCipher(long blockOffset) {
+        // GCM uses a 32-bit counter starting at 2 for a 96-bit IV. Payload length prevents wraparound.
+        long blockCounter = blockOffset + 2;
+        byte[] initialCounter = Arrays.copyOf(iv, CryptoScheme.BLOCK_SIZE);
+        for (int i = 15; i >= 12; i--) {
+            initialCounter[i] = (byte) blockCounter;
+            blockCounter >>>= Byte.SIZE;
+        }
         try {
-            // For a 96-bit IV, GCM's first payload counter is IV || 00 00 00 02.
-            // The GCM message length limit ensures that the low 32 bits never wrap.
-            byte[] initialCounter = Arrays.copyOf(iv, 16);
-            initialCounter[15] = 2;
             Cipher counter = provider == null ? Cipher.getInstance("AES/CTR/NoPadding")
                     : Cipher.getInstance("AES/CTR/NoPadding", provider);
-            counter.init(Cipher.DECRYPT_MODE, cek, new javax.crypto.spec.IvParameterSpec(initialCounter));
-            return new PostAuthenticationStream(input, counter, newCipher(Cipher.ENCRYPT_MODE),
-                    plaintextLength);
-        } catch (java.security.GeneralSecurityException e) {
-            throw new IllegalStateException("Unable to initialize GCM post-download authentication", e);
+            counter.init(Cipher.DECRYPT_MODE, cek, new IvParameterSpec(initialCounter));
+            return counter;
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException("Unable to initialize the GCM payload counter", e);
+        }
+    }
+
+    private static final class RangeStream extends InputStream implements Abortable {
+        private final InputStream input;
+        private final DataInputStream source;
+        private final Cipher cipher;
+        private final boolean unreadTag;
+        private final byte[] ciphertext = new byte[8192];
+        private long remaining;
+        private int prefix;
+        private byte[] plaintext;
+        private int offset;
+        private boolean closed;
+
+        RangeStream(InputStream input, Cipher cipher, int prefix, long length, boolean unreadTag) {
+            this.input = input;
+            this.source = new DataInputStream(input);
+            this.cipher = cipher;
+            this.unreadTag = unreadTag;
+            this.remaining = length + prefix;
+            this.prefix = prefix;
+        }
+
+        @Override
+        public int read() throws IOException {
+            return fill(1) ? plaintext[offset++] & 0xff : -1;
+        }
+
+        @Override
+        public int read(byte[] target, int start, int count) throws IOException {
+            if (start < 0 || count < 0 || start > target.length - count) {
+                throw new IndexOutOfBoundsException();
+            }
+            if (count == 0) {
+                return 0;
+            }
+            if (!fill(count)) {
+                return -1;
+            }
+            int size = Math.min(count, plaintext.length - offset);
+            System.arraycopy(plaintext, offset, target, start, size);
+            offset += size;
+            return size;
+        }
+
+        private boolean fill(int count) throws IOException {
+            if (closed) {
+                throw new IOException("GCM range stream is closed");
+            }
+            if (plaintext != null && offset < plaintext.length) {
+                return true;
+            }
+            if (remaining == 0) {
+                return false;
+            }
+            int blockSize = CryptoScheme.BLOCK_SIZE;
+            int needed = Math.min(count, ciphertext.length) + prefix;
+            int size = (int) Math.min(remaining, Math.min(ciphertext.length,
+                    ((needed + blockSize - 1) / blockSize) * blockSize));
+            try {
+                source.readFully(ciphertext, 0, size);
+                remaining -= size;
+                plaintext = remaining == 0 ? cipher.doFinal(ciphertext, 0, size) : cipher.update(ciphertext, 0, size);
+                if (plaintext == null || plaintext.length != size) {
+                    throw new IOException("Unexpected GCM range plaintext length");
+                }
+                offset = prefix;
+                prefix = 0;
+                return true;
+            } catch (GeneralSecurityException e) {
+                throw closeAfterFailure(new IOException("Unable to decrypt GCM range", e));
+            } catch (IOException e) {
+                throw closeAfterFailure(e);
+            }
+        }
+
+        private IOException closeAfterFailure(IOException failure) {
+            try {
+                close();
+            } catch (IOException | RuntimeException cleanup) {
+                if (cleanup != failure) {
+                    failure.addSuppressed(cleanup);
+                }
+            }
+            return failure;
+        }
+
+        @Override
+        public void close() throws IOException {
+            release(remaining != 0 || unreadTag);
+        }
+
+        @Override
+        public void abort() {
+            try {
+                release(true);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        }
+
+        private void release(boolean abort) throws IOException {
+            if (!closed) {
+                closed = true;
+                plaintext = null;
+                try (InputStream body = input) {
+                    if (abort && body instanceof Abortable) {
+                        ((Abortable) body).abort();
+                    }
+                }
+            }
         }
     }
 

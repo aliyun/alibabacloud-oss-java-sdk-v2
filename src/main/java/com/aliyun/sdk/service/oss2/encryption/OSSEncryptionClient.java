@@ -1,8 +1,6 @@
 package com.aliyun.sdk.service.oss2.encryption;
 
 import com.aliyun.sdk.service.oss2.AttributeKey;
-import com.aliyun.sdk.service.oss2.DefaultOSSClient;
-import com.aliyun.sdk.service.oss2.DefaultOSSDualClient;
 import com.aliyun.sdk.service.oss2.OSSAsyncClient;
 import com.aliyun.sdk.service.oss2.OSSClient;
 import com.aliyun.sdk.service.oss2.OperationInput;
@@ -38,11 +36,13 @@ import java.util.concurrent.*;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * OSS client wrapper that transparently encrypts uploads and decrypts downloads.
- * AES-256-CTR supports range reads and multipart uploads. AES-256-GCM supports authenticated downloads
- * of entire objects and sequential multipart uploads.
+ * AES-256-CTR supports range reads and multipart uploads. AES-256-GCM supports authenticated full-object
+ * downloads, opt-in unauthenticated synchronous range reads, and sequential multipart uploads.
  * <p>
  * For multipart uploads, pass the encryption context returned by {@link #initiateMultipartUpload}
  * to {@link #uploadPart}. Use the same client instance for the entire GCM multipart upload.
@@ -51,6 +51,8 @@ import java.util.function.Supplier;
  */
 public final class OSSEncryptionClient implements AutoCloseable {
 
+    private static final Pattern GCM_REQUEST_RANGE = Pattern.compile("bytes=([0-9]+)-([0-9]*)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern GCM_RESPONSE_RANGE = Pattern.compile("bytes ([0-9]+)-([0-9]+)/([0-9]+)", Pattern.CASE_INSENSITIVE);
     private static final Executor GCM_DOWNLOAD_CLEANUP = Executors.newCachedThreadPool(task -> {
         Thread thread = new Thread(task, "oss-gcm-download-cleanup");
         thread.setDaemon(true);
@@ -63,6 +65,7 @@ public final class OSSEncryptionClient implements AutoCloseable {
     private final boolean gcmCommitment;
     private final long bufferSize;
     private final boolean postDownloadAuthentication;
+    private final boolean unauthenticatedGcmRangeReads;
     private final Map<String, GcmUpload> gcmUploads = new java.util.concurrent.ConcurrentHashMap<>();
     private final OSSAsyncClient asyncClient;
     private final ExecutorService cryptoExecutor;
@@ -94,6 +97,7 @@ public final class OSSEncryptionClient implements AutoCloseable {
         this.gcmCommitment = encryptionConfig.algorithm() == ContentEncryptionAlgorithm.AES_GCM_WITH_KEY_COMMITMENT;
         this.bufferSize = encryptionConfig.bufferSize();
         this.postDownloadAuthentication = gcm && encryptionConfig.postDownloadAuthentication();
+        this.unauthenticatedGcmRangeReads = gcm && encryptionConfig.unauthenticatedGcmRangeReads();
         this.cipherBuilder = gcm
                 ? new GcmContentCipherBuilder(encryptionConfig.masterCipher(), cryptoConfig, gcmCommitment)
                 : new AesCtrContentCipherBuilder(encryptionConfig.masterCipher(), cryptoConfig);
@@ -688,7 +692,7 @@ public final class OSSEncryptionClient implements AutoCloseable {
 
     private <T extends AutoCloseable> void receiveGcmAsync(GetObjectRequest request, OperationOptions options,
             boolean spool, boolean interruptWorker, GcmDownloadFuture<T> download, GcmDownloadProcessor<T> processor) {
-        validateGcmGet(request);
+        validateGcmGet(request, false);
         CompletableFuture<T> result = download.state;
         GcmDownloadCancellation cancellation = download.cancellation;
         if (cancellation == null || result.isDone()) {
@@ -1084,37 +1088,88 @@ public final class OSSEncryptionClient implements AutoCloseable {
     }
 
     private static void checkGcmUploadLength(long length) {
-        if (length < 0 || length > (1L << 36) - 32) {
+        if (length < 0 || length > GcmCryptoScheme.MAX_PLAINTEXT_LENGTH) {
             throw new IllegalArgumentException("Invalid plaintext length for AES-GCM upload");
         }
     }
 
     private GetObjectResult getGcmObject(GetObjectRequest request, OperationOptions options) {
-        validateGcmGet(request);
-        OSSClient client = unwrap();
-        // Use the low-level path only for built-in clients; preserve custom getObject() implementations.
-        if (!postDownloadAuthentication
-                && (client.getClass() == DefaultOSSClient.class || client.getClass() == DefaultOSSDualClient.class)) {
-            Objects.requireNonNull(request.bucket(), "request.bucket is required");
-            Objects.requireNonNull(request.key(), "request.key is required");
-            OperationInput input = SerdeObjectBasic.fromGetObject(request);
-            input.opMetadata().put(AttributeKey.RESPONSE_HEADERS_READ, Boolean.TRUE);
-            input.opMetadata().put(ExecuteContext.SKIP_RESPONSE_BODY_PREFETCH, Boolean.TRUE);
-            return decryptGcmObject(SerdeObjectBasic.toGetObject(client.invokeOperation(input, options)));
+        validateGcmGet(request, unauthenticatedGcmRangeReads);
+        if (request.headers().containsKey("Range")) {
+            return getGcmRange(request, options);
         }
-        return decryptGcmObject(client.getObject(request, options));
+        return decryptGcmObject(unwrap().getObject(request, options), postDownloadAuthentication);
     }
 
-    private static void validateGcmGet(GetObjectRequest request) {
-        if (request.headers().keySet().stream().anyMatch("Range"::equalsIgnoreCase)
-                || request.parameters().containsKey("partNumber") || request.process() != null
+    private static void validateGcmGet(GetObjectRequest request, boolean allowRange) {
+        if (request.parameters().containsKey("partNumber") || request.process() != null
                 || request.dataConsumerSupplier() != null) {
-            throw new UnsupportedOperationException("GCM GetObject requires a full, unprocessed object");
+            throw new UnsupportedOperationException("GCM GetObject requires an unprocessed object and no custom response consumer");
+        }
+        if (!allowRange && request.headers().containsKey("Range")) {
+            throw new UnsupportedOperationException("GCM Range GET requires synchronous getObject with enableUnauthenticatedGcmRangeReads(true)");
         }
     }
 
-    private GetObjectResult decryptGcmObject(GetObjectResult result) {
-        return decryptGcmObject(result, postDownloadAuthentication);
+    private GetObjectResult getGcmRange(GetObjectRequest request, OperationOptions options) {
+        Matcher range = GCM_REQUEST_RANGE.matcher(Objects.toString(request.range(), ""));
+        if (!range.matches()) {
+            throw new IllegalArgumentException("GCM Range GET requires bytes=start-end or bytes=start-");
+        }
+        long start = Long.parseLong(range.group(1));
+        long end = range.group(2).isEmpty() ? -1 : Long.parseLong(range.group(2));
+        if (start >= GcmCryptoScheme.MAX_PLAINTEXT_LENGTH || (end != -1 && end < start)) {
+            throw new IllegalArgumentException("Invalid GCM plaintext range");
+        }
+        long alignedStart = start - start % CryptoScheme.BLOCK_SIZE;
+        long maxWireEnd = GcmCryptoScheme.MAX_PLAINTEXT_LENGTH + GcmCryptoScheme.GCM_TAG_LENGTH - 1;
+        long wireEnd = end == -1 ? -1 : Math.min(end, maxWireEnd);
+        GetObjectRequest adjusted = request.toBuilder()
+                .range("bytes=" + alignedStart + "-" + (wireEnd == -1 ? "" : Long.toString(wireEnd)))
+                .header("x-oss-range-behavior", "standard").build();
+        GetObjectResult result = unwrap().getObject(adjusted, options);
+        InputStream stream = result.body();
+        try {
+            Matcher contentRange = GCM_RESPONSE_RANGE.matcher(Objects.toString(result.contentRange(), ""));
+            if (result.statusCode() != 206 || !contentRange.matches()) {
+                throw new IllegalArgumentException("GCM Range GET requires a 206 response with a valid Content-Range");
+            }
+            long responseStart = Long.parseLong(contentRange.group(1));
+            long responseEnd = Long.parseLong(contentRange.group(2));
+            long wireTotal = Long.parseLong(contentRange.group(3));
+            long expectedEnd = wireEnd == -1 ? wireTotal - 1 : Math.min(wireEnd, wireTotal - 1);
+            Long wireLength = contentLength(result.headers());
+            if (wireTotal < GcmCryptoScheme.GCM_TAG_LENGTH || wireTotal > maxWireEnd + 1
+                    || responseStart != alignedStart || responseEnd != expectedEnd || responseEnd < responseStart
+                    || wireLength == null || wireLength != responseEnd - responseStart + 1) {
+                throw new IllegalArgumentException("GCM Range GET response does not match its requested range");
+            }
+            long plaintextTotal = wireTotal - GcmCryptoScheme.GCM_TAG_LENGTH;
+            if (start >= plaintextTotal) {
+                throw new IllegalArgumentException("GCM plaintext range starts beyond the end of the object");
+            }
+            Envelope envelope = readGcmEnvelope(result.headers());
+            if (envelope.unencryptedContentLength() == null) {
+                throw new IllegalArgumentException("GCM Range GET requires plaintext length metadata");
+            }
+            validateGcmPlaintextLength(envelope, plaintextTotal);
+            if (stream == null) {
+                throw new IllegalStateException("Missing GCM response body");
+            }
+            long plaintextEnd = Math.min(responseEnd, plaintextTotal - 1);
+            long plaintextLength = plaintextEnd - start + 1;
+            GcmContentCipher cipher = (GcmContentCipher) cipherBuilder.fromEnvelope(envelope);
+            InputStream body = cipher.openUnauthenticatedRange(stream, alignedStart, (int) (start - alignedStart),
+                    plaintextLength, responseEnd > plaintextEnd);
+            Map<String, String> headers = MapUtils.caseInsensitiveMap();
+            headers.putAll(result.headers());
+            headers.put("Content-Length", Long.toString(plaintextLength));
+            headers.put("Content-Range", "bytes " + start + "-" + plaintextEnd + "/" + plaintextTotal);
+            return result.toBuilder().headers(headers).innerBody(body).build();
+        } catch (RuntimeException | Error failure) {
+            abandonGcmBody(stream, failure);
+            throw failure;
+        }
     }
 
     private GetObjectResult decryptGcmObject(GetObjectResult result, boolean post) {
@@ -1125,32 +1180,7 @@ public final class OSSEncryptionClient implements AutoCloseable {
             if (result.statusCode() == 206 || result.contentRange() != null) {
                 throw new UnsupportedOperationException("GCM GetObject does not support partial responses");
             }
-            if (headers.containsKey(CryptoHeaders.X_OSS_META_CRYPTO_FORMAT)
-                    || headers.containsKey(CryptoHeaders.X_OSS_META_CRYPTO_TAG)
-                    || headers.containsKey(CryptoHeaders.X_OSS_META_CRYPTO_MESSAGE_ID)
-                    || headers.containsKey(CryptoHeaders.X_OSS_META_CRYPTO_KEY_COMMITMENT)) {
-                throw new IllegalArgumentException("Unsupported GCM envelope metadata; use a format suffix and a tail tag");
-            }
-            Envelope envelope = Envelope.fromHeaders(headers);
-            String format = envelope.format();
-            boolean committed = CryptoHeaders.GCM_COMMIT_V2.equals(format);
-            if (!committed && !CryptoHeaders.GCM_TAIL_V1.equals(format)) {
-                throw new IllegalArgumentException("Unknown GCM envelope format: " + format);
-            }
-            if (gcmCommitment && !committed) {
-                throw new IllegalArgumentException("GCM key commitment is required by the configured algorithm");
-            }
-            if (!gcmCommitment && committed) {
-                throw new UnsupportedOperationException("Object requires AES-GCM with key commitment");
-            }
-            CipherMetadata metadata = cipherBuilder.getCipherMetadata();
-            if (!metadata.cekAlgorithm().equals(envelope.cekAlg())) {
-                throw new UnsupportedOperationException("Object content encryption does not match AES-GCM: "
-                        + envelope.cekAlg());
-            }
-            if (!Objects.equals(metadata.wrapAlgorithm(), envelope.wrapAlg())) {
-                throw new UnsupportedOperationException("Object key wrap algorithm does not match the configured MasterCipher");
-            }
+            Envelope envelope = readGcmEnvelope(headers);
             Long wireLength = contentLength(headers);
             if (wireLength == null) {
                 throw new IllegalArgumentException("GCM GetObject requires Content-Length");
@@ -1168,14 +1198,14 @@ public final class OSSEncryptionClient implements AutoCloseable {
             if (stream == null) {
                 throw new IllegalStateException("Missing GCM response body");
             }
-            if (plaintextLength > (1L << 36) - 32) {
+            if (plaintextLength > GcmCryptoScheme.MAX_PLAINTEXT_LENGTH) {
                 throw new IllegalArgumentException("Invalid GCM response length");
             }
             if (!post && wireLength > Integer.MAX_VALUE - 8L) {
                 throw new UnsupportedOperationException("GCM GetObject exceeds the Java array capacity for buffered decryption");
             }
             GcmContentCipher cipher = null;
-            if (committed || post) {
+            if (gcmCommitment || post) {
                 validateGcmPlaintextLength(envelope, plaintextLength);
                 cipher = (GcmContentCipher) cipherBuilder.fromEnvelope(envelope);
             }
@@ -1206,6 +1236,36 @@ public final class OSSEncryptionClient implements AutoCloseable {
             }
             throw new UncheckedIOException("Unable to read the GCM download body", failure);
         }
+    }
+
+    private Envelope readGcmEnvelope(Map<String, String> headers) {
+        if (headers.containsKey(CryptoHeaders.X_OSS_META_CRYPTO_FORMAT)
+                || headers.containsKey(CryptoHeaders.X_OSS_META_CRYPTO_TAG)
+                || headers.containsKey(CryptoHeaders.X_OSS_META_CRYPTO_MESSAGE_ID)
+                || headers.containsKey(CryptoHeaders.X_OSS_META_CRYPTO_KEY_COMMITMENT)) {
+            throw new IllegalArgumentException("Unsupported GCM envelope metadata; use a format suffix and a tail tag");
+        }
+        Envelope envelope = Envelope.fromHeaders(headers);
+        String format = envelope.format();
+        boolean committed = CryptoHeaders.GCM_COMMIT_V2.equals(format);
+        if (!committed && !CryptoHeaders.GCM_TAIL_V1.equals(format)) {
+            throw new IllegalArgumentException("Unknown GCM envelope format: " + format);
+        }
+        if (gcmCommitment && !committed) {
+            throw new IllegalArgumentException("GCM key commitment is required by the configured algorithm");
+        }
+        if (!gcmCommitment && committed) {
+            throw new UnsupportedOperationException("Object requires AES-GCM with key commitment");
+        }
+        CipherMetadata metadata = cipherBuilder.getCipherMetadata();
+        if (!metadata.cekAlgorithm().equals(envelope.cekAlg())) {
+            throw new UnsupportedOperationException("Object content encryption does not match AES-GCM: "
+                    + envelope.cekAlg());
+        }
+        if (!Objects.equals(metadata.wrapAlgorithm(), envelope.wrapAlg())) {
+            throw new UnsupportedOperationException("Object key wrap algorithm does not match the configured MasterCipher");
+        }
+        return envelope;
     }
 
     private static void abandonGcmBody(InputStream stream, Throwable failure) {
