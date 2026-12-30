@@ -16,6 +16,9 @@ public final class Envelope {
     private final String matDesc;
     private final String wrapAlg;
     private final String cekAlg;
+    private final String format;
+    private final String messageId;
+    private final String keyCommitment;
     private final String unencryptedMD5;
     private final String unencryptedContentLength;
 
@@ -25,6 +28,9 @@ public final class Envelope {
         this.matDesc = builder.matDesc;
         this.wrapAlg = builder.wrapAlg;
         this.cekAlg = builder.cekAlg;
+        this.format = builder.format;
+        this.messageId = builder.messageId;
+        this.keyCommitment = builder.keyCommitment;
         this.unencryptedMD5 = builder.unencryptedMD5;
         this.unencryptedContentLength = builder.unencryptedContentLength;
     }
@@ -49,6 +55,18 @@ public final class Envelope {
         return cekAlg;
     }
 
+    public String format() {
+        return format;
+    }
+
+    public String messageId() {
+        return messageId;
+    }
+
+    public String keyCommitment() {
+        return keyCommitment;
+    }
+
     public String unencryptedMD5() {
         return unencryptedMD5;
     }
@@ -69,7 +87,31 @@ public final class Envelope {
     public static Envelope fromHeaders(Map<String, String> headers) {
         String b64Key = headers.get(CryptoHeaders.X_OSS_META_CRYPTO_KEY);
         String b64IV = headers.get(CryptoHeaders.X_OSS_META_CRYPTO_IV);
-        if (b64Key == null || b64IV == null) {
+        String cekAlg = headers.get(CryptoHeaders.X_OSS_META_CRYPTO_CEK_ALG);
+        String format = null;
+        int separator = cekAlg == null ? -1 : cekAlg.indexOf(CryptoHeaders.GCM_FORMAT_SEPARATOR);
+        if (separator >= 0) {
+            if (separator == 0 || separator == cekAlg.length() - 1
+                    || cekAlg.indexOf(CryptoHeaders.GCM_FORMAT_SEPARATOR, separator + 1) >= 0) {
+                throw new IllegalArgumentException("Invalid GCM algorithm and format metadata");
+            }
+            format = cekAlg.substring(separator + 1);
+            cekAlg = cekAlg.substring(0, separator);
+        }
+        String messageId = null;
+        String commitment = null;
+        boolean committed = CryptoHeaders.GCM_COMMIT_V2.equals(format);
+        if (committed) {
+            int split = b64IV == null ? -1 : b64IV.indexOf(CryptoHeaders.GCM_FORMAT_SEPARATOR);
+            if (split <= 0 || split == b64IV.length() - 1
+                    || b64IV.indexOf(CryptoHeaders.GCM_FORMAT_SEPARATOR, split + 1) >= 0) {
+                throw new IllegalArgumentException("GCM key commitment start must contain a message ID and a commitment");
+            }
+            messageId = b64IV.substring(0, split);
+            commitment = b64IV.substring(split + 1);
+            b64IV = null;
+        }
+        if (b64Key == null || (b64IV == null && !committed)) {
             throw new RuntimeException("Encrypted CEK or IV not found in response headers");
         }
 
@@ -82,7 +124,9 @@ public final class Envelope {
                 .cipherKey(b64Key)
                 .iv(b64IV)
                 .wrapAlg(wrapAlg)
-                .cekAlg(headers.get(CryptoHeaders.X_OSS_META_CRYPTO_CEK_ALG))
+                .cekAlg(cekAlg)
+                .format(format)
+                .commitment(messageId, commitment)
                 .matDesc(headers.get(CryptoHeaders.X_OSS_META_CRYPTO_MATDESC))
                 .unencryptedMD5(headers.get(CryptoHeaders.X_OSS_META_CRYPTO_UNENCRYPTION_CONTENT_MD5))
                 .unencryptedContentLength(headers.get(CryptoHeaders.X_OSS_META_CRYPTO_UNENCRYPTION_CONTENT_LENGTH))
@@ -99,6 +143,9 @@ public final class Envelope {
         private String matDesc;
         private String wrapAlg;
         private String cekAlg;
+        private String format;
+        private String messageId;
+        private String keyCommitment;
         private String unencryptedMD5;
         private String unencryptedContentLength;
 
@@ -126,6 +173,17 @@ public final class Envelope {
 
         public Builder cekAlg(String value) {
             this.cekAlg = value;
+            return this;
+        }
+
+        private Builder format(String value) {
+            this.format = value;
+            return this;
+        }
+
+        private Builder commitment(String messageId, String keyCommitment) {
+            this.messageId = messageId;
+            this.keyCommitment = keyCommitment;
             return this;
         }
 

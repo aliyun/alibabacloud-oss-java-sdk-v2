@@ -6,11 +6,28 @@ import org.junit.Test;
 
 import javax.crypto.Cipher;
 import javax.crypto.SecretKey;
+import javax.crypto.spec.SecretKeySpec;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 public class CryptoSchemeTest {
+    @Test
+    public void testAes256GcmKnownAnswer() throws Exception {
+        CryptoScheme scheme = CryptoScheme.fromCEKAlgo("AES/GCM/NoPadding");
+        SecretKey cek = new SecretKeySpec(new byte[32], "AES");
+        byte[] plaintext = new byte[16];
+        byte[] iv = new byte[12];
+        String hex = "cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919";
+        byte[] expected = new byte[hex.length() / 2];
+        for (int i = 0; i < expected.length; i++) {
+            expected[i] = (byte) Integer.parseInt(hex.substring(2 * i, 2 * i + 2), 16);
+        }
+
+        assertArrayEquals(expected, scheme.createCryptoCipher(cek, iv, Cipher.ENCRYPT_MODE, null).doFinal(plaintext));
+        assertArrayEquals(plaintext, scheme.createCryptoCipher(cek, iv, Cipher.DECRYPT_MODE, null).doFinal(expected));
+    }
+
     @Test
     public void testAdjustIvNormal() {
         try {

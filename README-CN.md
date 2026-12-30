@@ -173,6 +173,51 @@ public class Example {
 
 ```
 
+## 客户端信封加密
+
+客户端加密只提供同步接口。通过 `EncryptionConfiguration` 配置现有的 `OSSEncryptionClient`。内容加密算法与数据密钥包裹算法分别配置：
+
+| 内容算法 | 配置 | 支持的操作 |
+| --- | --- | --- |
+| AES-256-CTR | `ContentEncryptionAlgorithm.AES_CTR`（默认） | 上传、下载、范围读取、分片上传；不提供内容认证。 |
+| AES-256-GCM（无 KDF） | `ContentEncryptionAlgorithm.AES_GCM` | 已知长度的流式上传、顺序分片上传、完整对象认证下载。下载默认加密响应体上限为 64 MiB，可配置。 |
+
+```java
+MasterCipher masterCipher = OaepRsaMasterCipher.ofSha256(keyPair, null);
+EncryptionConfiguration config = EncryptionConfiguration.newBuilder()
+        .masterCipher(masterCipher)
+        .algorithm(ContentEncryptionAlgorithm.AES_GCM)
+        .build();
+OSSEncryptionClient encryptionClient = new OSSEncryptionClient(ossClient, config);
+```
+
+GCM 为每个对象生成独立的数据密钥和 96 位随机 nonce。新对象写入 `x-oss-meta-client-side-encryption-cek-alg: AES/GCM/NoPadding,gcm-tail-v1`，正文末尾追加一个 16 字节认证标签，不再写独立的 `format` 或 `tag` 元数据。不支持使用独立 `format` 或元数据标签的未发布草稿格式。不支持 GCM 的旧版 SDK 无法读取这些对象。该信封与 AWS 不互通。
+
+- **上传：**`putObject` 流式处理已知长度的正文，不整对象缓冲，不接受调用方提供的 `Content-MD5`。空对象使用 `putObject`；超过单次 PUT 长度限制时，请使用分片上传。分片初始化时填写明文的 `csePartSize` 和 `cseDataSize`，在同一个客户端实例中将返回的 `CSEContext` 传给 `uploadPart`，从第 1 片开始顺序上传。非末片须按 16 字节对齐，只有末片附加标签；完成时提交每片成功回执中的片号和 ETag。上传不受 64 MiB 下载限制，仍须遵守 OSS 接口和 GCM 长度限制。
+- **失败处理：**GCM 请求体不可重放。分片开始后失败须中止并重新发起；完成结果不确定时，先查询服务端对象状态。暂不提供自动分片或跨进程续传。
+- **下载：**需要正文认证的 GCM GET 要求返回完整对象和 `Content-Length`，不支持服务端内容处理或 `partNumber`。读取 CTR 对象请使用 CTR 配置。
+- **同步 Range GET（显式开启）：**普通 GCM 和承诺 GCM 都可配置 `enableUnauthenticatedGcmRangeReads(true)`，再通过 `GetObjectRequest.range("bytes=10-20")` 或 `range("bytes=10-")` 指定单段范围。不支持后缀或多段范围。范围按明文字节计算；`body()`、`Content-Length` 和 `Content-Range` 均不包含 16 字节尾标签。终点超出末尾时截断，起点到达或超出末尾时拒绝。**返回的明文未经正文认证，没有 `verify()` 方法。** 承诺格式仍校验密钥承诺。该选项不能与事后认证同时启用，也不影响整对象认证。
+
+GCM 示例运行时需要 Bouncy Castle（`org.bouncycastle:bcprov-jdk18on`），`samples/pom.xml` 已声明该依赖。如果手工配置 Java 类路径，请将对应的 JAR 加入类路径。
+
+`ClientGcmPutObject` 和 `ClientGcmMultipartUpload` 只上传，只需要公钥。下载已存在的对象请单独运行 `ClientGcmGetObject`，传入 `--region`、`--bucket`、`--key`、`--private_key`（匹配的 RSA PKCS#8 PEM）和 `--download_path`（尚不存在的本地目标文件）。下载示例支持以下模式：
+
+| `--download_mode` | SDK 配置 | 适用场景 |
+| --- | --- | --- |
+| `default`（可省略） | 无需设置 | 先认证再返回明文。加密响应体须不超过 64 MiB，`gcm-tail-v1` 的 16 字节尾标签计入上限。 |
+| `larger-buffer` | `setBufferSize(long)` | 对更大的对象仍先认证再返回明文。下载 100 MiB 原文件时可传 `--download_buffer_size=134217728`（128 MiB，也是该模式的示例默认值）。实际下载仍受 Java 数组容量（小于 2 GiB）和堆内存限制。 |
+| `delayed` | `enablePostDownloadAuthentication(true)` | 完整读取明文后显式调用 `verify()`。读到 EOF 或关闭流**不代表明文已通过认证**。 |
+
+下载示例在目标目录暂存明文，认证通过后原子发布且不覆盖已有目标，要求文件系统支持硬链接。请使用可信目录。如果业务允许原子替换已有目标，可使用 `GcmDownloads.ensureWrite(...)`。64 MiB 仅限制默认缓冲下载，不限制上传或显式事后模式；事后模式仍受 GCM、加密提供者和资源限制。缓冲超限不会自动切换模式。
+
+若需要强制密钥承诺，在 `EncryptionConfiguration.algorithm(...)` 中选择 `ContentEncryptionAlgorithm.AES_GCM_WITH_KEY_COMMITMENT`。同步 PUT、顺序分片上传与整对象 GET 均支持该模式。新对象将 `x-oss-meta-client-side-encryption-cek-alg` 写为 `AES-256-GCM-HKDF-SHA512-COMMIT-KEY,gcm-commit-v2`，并在 `x-oss-meta-client-side-encryption-start` 中保存 `Base64(messageId),Base64(commitment)`。不支持未发布的 `gcm-commit-v1` 信封。开启 GCM 写入前，请确保所有读端均支持所选格式。默认的 `AES_CTR` 不变。启用后拒绝读取没有密钥承诺的对象；存量对象应使用原算法读取或重新加密。该格式与 S3 Encryption Client 不互通。
+
+承诺模式用 HKDF-SHA-512 分别派生承诺值和正文密钥。下载时验证解包后的数据密钥与保存的承诺值相匹配，不匹配则不交付明文。承诺校验不绑定桶名或对象名，也不能代替 GCM 标签认证。提供者可能限制单条 GCM 消息的累计长度（例如 Java 8 SunJCE 约 2 GiB），缩小分片无法绕过。
+
+`RsaMasterCipher` 继续使用 PKCS#1 v1.5；`OaepRsaMasterCipher` 使用 OAEP-SHA-256（MGF1 同样使用 SHA-256）。私钥保存在 KMS 时，可用 `ofSha256WithRemoteDecryptor` 配置 RSA 公钥和解包回调。回调使用应用的 RAM 角色调用 [KMS AsymmetricDecrypt](https://help.aliyun.com/zh/kms/key-management-service/developer-reference/api-kms-2016-01-20-asymmetricdecrypt)，传入匹配的密钥 ID 和版本，算法为 `RSAES_OAEP_SHA_256`；将收到的原始密文字节编码为 Base64 传给 KMS，再解码返回的 `Plaintext`。无 KDF 的 `AES_GCM` 分别解包数据密钥和 nonce；`AES_GCM_WITH_KEY_COMMITMENT` 只解包数据密钥。两种模式都无须导出私钥。
+
+使用 AES-GCM 或 RSA-OAEP 不代表 SDK 已通过 FIPS 认证。需要符合 FIPS 140-3 时，请单独核验部署所用密码模块的证书和批准运行模式。
+
 ## 更多示例
 请参看`samples`目录
 
