@@ -1,6 +1,5 @@
 package com.aliyun.sdk.service.oss2.transport.apache5client;
 
-import com.aliyun.sdk.service.oss2.internal.TransportExecuteMiddleware.AsyncResponseConsumerTransport;
 import com.aliyun.sdk.service.oss2.transport.*;
 import org.apache.hc.client5.http.async.methods.SimpleHttpRequest;
 import org.apache.hc.client5.http.async.methods.SimpleHttpResponse;
@@ -26,7 +25,7 @@ import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 
-public class Apache5AsyncHttpClient implements AsyncResponseConsumerTransport, AutoCloseable {
+public class Apache5AsyncHttpClient implements HttpClient, AutoCloseable {
 
     private static final List<String> IGNORE_HEADERS = Collections.singletonList("Content-Length");
 
@@ -67,10 +66,10 @@ public class Apache5AsyncHttpClient implements AsyncResponseConsumerTransport, A
         CompletableFuture<ResponseMessage> cf = new CompletableFuture<>();
 
         try {
-            CompletableFuture<Void> cancel = context.get(RequestContext.Key.ASYNC_REQUEST_CANCEL);
-            if (cancel != null && cancel.isDone()) {
-                cf.cancel(false);
-                return cf;
+            // Not support ResponseHeadersRead
+            if (RequestContext.HttpCompletionOption.ResponseHeadersRead.equals(
+                    context.get(RequestContext.Key.HTTP_COMPLETION_OPTION))) {
+                throw new UnsupportedOperationException(this.name() + " does not support ResponseHeadersRead.");
             }
 
             // request
@@ -79,10 +78,9 @@ public class Apache5AsyncHttpClient implements AsyncResponseConsumerTransport, A
 
             BinaryDataConsumerSupplier dataConsumerSupplier = context.get(RequestContext.Key.RESPONSE_CONSUMER_SUPPLIER);
 
-            CustomAsyncResponseConsumer consumer = new CustomAsyncResponseConsumer(dataConsumerSupplier);
-            java.util.concurrent.Future<?> exchange = this.httpClient.execute(
+            this.httpClient.execute(
                     requestProducer,
-                    consumer,
+                    new CustomAsyncResponseConsumer(dataConsumerSupplier),
                     null,
                     httpContext
                     , new FutureCallback<SimpleHttpResponse>() {
@@ -108,12 +106,9 @@ public class Apache5AsyncHttpClient implements AsyncResponseConsumerTransport, A
 
                         @Override
                         public void cancelled() {
-                            cf.cancel(false);
+                            cf.cancel(true);
                         }
                     });
-            if (cancel != null) {
-                cancel.thenRun(() -> exchange.cancel(true));
-            }
         } catch (Exception e) {
             cf.completeExceptionally(e);
         }

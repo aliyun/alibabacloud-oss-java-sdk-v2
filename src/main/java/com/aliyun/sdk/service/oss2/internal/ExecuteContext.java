@@ -1,6 +1,5 @@
 package com.aliyun.sdk.service.oss2.internal;
 
-import com.aliyun.sdk.service.oss2.AttributeMap;
 import com.aliyun.sdk.service.oss2.io.ObservableInputStream;
 import com.aliyun.sdk.service.oss2.io.StreamObserver;
 import com.aliyun.sdk.service.oss2.signer.SigningContext;
@@ -15,8 +14,6 @@ import java.util.function.Consumer;
  * Execution context class used to store runtime configuration and state information during request execution
  */
 public class ExecuteContext {
-    public static final AttributeMap.Key<Boolean> REQUIRE_ASYNC_RESPONSE_CONSUMER = new AttributeMap.Key<Boolean>(Boolean.class) {};
-
     /**
      * Maximum number of retry attempts allowed for the current request
      */
@@ -47,12 +44,10 @@ public class ExecuteContext {
      * It is the streaming mode.
      */
     public Boolean responseHeadersRead;
-    public java.util.concurrent.CompletableFuture<Void> asyncRequestCancel;
 
 
     public ObservableInputStream observableInputStream;
 
 
     public BinaryDataConsumerSupplier dataConsumerSupplier;
-    public boolean requireAsyncResponseConsumer;
 }

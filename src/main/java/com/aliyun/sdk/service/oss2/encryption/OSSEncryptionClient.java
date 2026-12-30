@@ -1,10 +1,8 @@
 package com.aliyun.sdk.service.oss2.encryption;
 
-import com.aliyun.sdk.service.oss2.AttributeKey;
-import com.aliyun.sdk.service.oss2.OSSAsyncClient;
 import com.aliyun.sdk.service.oss2.OSSClient;
-import com.aliyun.sdk.service.oss2.OperationInput;
 import com.aliyun.sdk.service.oss2.OperationOptions;
+import com.aliyun.sdk.service.oss2.encryption.crypto.CryptoCipher;
 import com.aliyun.sdk.service.oss2.encryption.crypto.CryptoScheme;
 import com.aliyun.sdk.service.oss2.encryption.crypto.GcmCryptoScheme;
 import com.aliyun.sdk.service.oss2.encryption.internal.AesCtrContentCipherBuilder;
@@ -13,14 +11,9 @@ import com.aliyun.sdk.service.oss2.encryption.internal.CryptoHeaders;
 import com.aliyun.sdk.service.oss2.encryption.internal.CryptoUtils;
 import com.aliyun.sdk.service.oss2.encryption.internal.GcmContentCipher;
 import com.aliyun.sdk.service.oss2.encryption.internal.GcmContentCipherBuilder;
-import com.aliyun.sdk.service.oss2.encryption.internal.GcmDownloadStorage;
-import com.aliyun.sdk.service.oss2.encryption.crypto.CryptoCipher;
-import com.aliyun.sdk.service.oss2.internal.ExecuteContext;
 import com.aliyun.sdk.service.oss2.models.*;
-import com.aliyun.sdk.service.oss2.transform.SerdeObjectBasic;
 import com.aliyun.sdk.service.oss2.transport.Abortable;
 import com.aliyun.sdk.service.oss2.transport.BinaryData;
-import com.aliyun.sdk.service.oss2.transport.BinaryDataConsumerSupplier;
 import com.aliyun.sdk.service.oss2.utils.Base64Utils;
 import com.aliyun.sdk.service.oss2.utils.IOUtils;
 import com.aliyun.sdk.service.oss2.utils.MapUtils;
@@ -29,13 +22,8 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
-import java.nio.ByteBuffer;
-import java.nio.channels.WritableByteChannel;
 import java.util.*;
-import java.util.concurrent.*;
-import java.util.function.Consumer;
-import java.util.function.Function;
-import java.util.function.Supplier;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -53,11 +41,6 @@ public final class OSSEncryptionClient implements AutoCloseable {
 
     private static final Pattern GCM_REQUEST_RANGE = Pattern.compile("bytes=([0-9]+)-([0-9]*)", Pattern.CASE_INSENSITIVE);
     private static final Pattern GCM_RESPONSE_RANGE = Pattern.compile("bytes ([0-9]+)-([0-9]+)/([0-9]+)", Pattern.CASE_INSENSITIVE);
-    private static final Executor GCM_DOWNLOAD_CLEANUP = Executors.newCachedThreadPool(task -> {
-        Thread thread = new Thread(task, "oss-gcm-download-cleanup");
-        thread.setDaemon(true);
-        return thread;
-    });
 
     private final OSSClient innerClient;
     private final ContentCipherBuilder cipherBuilder;
@@ -66,29 +49,11 @@ public final class OSSEncryptionClient implements AutoCloseable {
     private final long bufferSize;
     private final boolean postDownloadAuthentication;
     private final boolean unauthenticatedGcmRangeReads;
-    private final Map<String, GcmUpload> gcmUploads = new java.util.concurrent.ConcurrentHashMap<>();
-    private final OSSAsyncClient asyncClient;
-    private final ExecutorService cryptoExecutor;
-    private final Set<CompletableFuture<?>> pending = ConcurrentHashMap.newKeySet();
-    private volatile boolean closed;
+    private final Map<String, GcmUpload> gcmUploads = new ConcurrentHashMap<>();
+    private boolean closed;
 
     public OSSEncryptionClient(OSSClient innerClient, EncryptionConfiguration encryptionConfig) {
-        this(Objects.requireNonNull(innerClient, "innerClient"), null, encryptionConfig);
-    }
-
-    /** Creates an encryption client backed by asynchronous OSS operations. Only AES-GCM is supported. */
-    public static OSSEncryptionClient forAsync(OSSAsyncClient client, EncryptionConfiguration configuration) {
-        Objects.requireNonNull(configuration, "configuration");
-        if (!configuration.algorithm().isGcm()) {
-            throw new UnsupportedOperationException("Asynchronous encryption requires AES-GCM");
-        }
-        return new OSSEncryptionClient(null, Objects.requireNonNull(client, "client"), configuration);
-    }
-
-    private OSSEncryptionClient(OSSClient innerClient, OSSAsyncClient asyncClient,
-                                EncryptionConfiguration encryptionConfig) {
-        this.innerClient = innerClient;
-        this.asyncClient = asyncClient;
+        this.innerClient = Objects.requireNonNull(innerClient, "innerClient");
         Objects.requireNonNull(encryptionConfig, "encryptionConfig");
         CryptoConfiguration cryptoConfig = encryptionConfig.cryptoConfig() != null
                 ? encryptionConfig.cryptoConfig()
@@ -101,46 +66,21 @@ public final class OSSEncryptionClient implements AutoCloseable {
         this.cipherBuilder = gcm
                 ? new GcmContentCipherBuilder(encryptionConfig.masterCipher(), cryptoConfig, gcmCommitment)
                 : new AesCtrContentCipherBuilder(encryptionConfig.masterCipher(), cryptoConfig);
-        this.cryptoExecutor = asyncClient == null ? null : Executors.newFixedThreadPool(4, task -> {
-            Thread thread = new Thread(task, "oss-async-encryption");
-            thread.setDaemon(true);
-            return thread;
-        });
     }
 
     /** Returns the underlying synchronous client for operations that bypass encryption. */
     public OSSClient unwrap() {
-        if (innerClient == null) {
-            throw new UnsupportedOperationException("Use the asynchronous encryption methods or unwrapAsync()");
-        }
         return innerClient;
-    }
-
-    /** Returns the underlying asynchronous client for operations that bypass encryption. */
-    public OSSAsyncClient unwrapAsync() {
-        if (asyncClient == null) {
-            throw new UnsupportedOperationException("Create the encryption client with forAsync()");
-        }
-        return asyncClient;
     }
 
     @Override
     public void close() throws Exception {
-        List<CompletableFuture<?>> inFlight;
         synchronized (gcmUploads) {
             closed = true;
             gcmUploads.values().forEach(GcmUpload::invalidate);
             gcmUploads.clear();
-            inFlight = new ArrayList<>(pending);
         }
-        if (asyncClient == null) {
-            innerClient.close();
-        } else {
-            inFlight.forEach(future -> future.cancel(true));
-            // Interrupting a caller-owned channel can close it implicitly.
-            cryptoExecutor.shutdown();
-            asyncClient.close();
-        }
+        innerClient.close();
     }
 
     // ==================== putObject ====================
@@ -452,533 +392,6 @@ public final class OSSEncryptionClient implements AutoCloseable {
 
     public GetObjectMetaResult getObjectMeta(GetObjectMetaRequest request, OperationOptions options) {
         return unwrap().getObjectMeta(request, options);
-    }
-
-    /** Uploads an AES-GCM object using the underlying asynchronous client. */
-    public CompletableFuture<PutObjectResult> putObjectAsync(PutObjectRequest request) {
-        return putObjectAsync(request, OperationOptions.defaults());
-    }
-
-    public CompletableFuture<PutObjectResult> putObjectAsync(PutObjectRequest request, OperationOptions options) {
-        return startAsync(result -> {
-            GcmBody<PutObjectRequest> body = prepareGcmPut(request);
-            sendGcmBody(result, body.stream, () -> asyncClient.putObjectAsync(body.request, singleAttempt(options)),
-                    value -> {}, () -> {});
-        });
-    }
-
-    /** Downloads and authenticates an entire AES-GCM object before completing the future. */
-    public CompletableFuture<GetObjectResult> getObjectAsync(GetObjectRequest request) {
-        return getObjectAsync(request, OperationOptions.defaults());
-    }
-
-    public CompletableFuture<GetObjectResult> getObjectAsync(GetObjectRequest request, OperationOptions options) {
-        GcmDownloadFuture<GetObjectResult> download = new GcmDownloadFuture<>();
-        return startAsync(download, download.state, result -> {
-            receiveGcmAsync(request, options, false, true, download, (wire, cancellation) -> decryptGcmObject(wire, false));
-        });
-    }
-
-    /**
-     * Transfers unverified plaintext to a sink. Call {@link GcmDownloadResult#verify()} before trusting it.
-     * Cancellation or early completion (including a future timeout) stops reception and further writes.
-     * The SDK closes SDK-owned sinks without waiting for their close to finish. A sink returned after
-     * termination is not used and is closed only if SDK-owned. Callers must unblock pending writes
-     * to caller-owned sinks; the SDK does not close or interrupt them.
-     */
-    public CompletableFuture<GcmDownloadResult> getObjectToSinkAsync(GetObjectRequest request,
-            BinaryDataConsumerSupplier supplier) {
-        return getObjectToSinkAsync(request, supplier, OperationOptions.defaults());
-    }
-
-    public CompletableFuture<GcmDownloadResult> getObjectToSinkAsync(GetObjectRequest request,
-            BinaryDataConsumerSupplier supplier, OperationOptions options) {
-        GcmDownloadFuture<GcmDownloadResult> download = new GcmDownloadFuture<>();
-        return startAsync(download, download.state, result -> {
-            Objects.requireNonNull(supplier, "supplier");
-            boolean autoRelease = supplier.autoRelease();
-            receiveGcmAsync(request, options, true, autoRelease, download, (wire, cancellation) -> {
-                try (GetObjectResult plaintext = decryptGcmObject(wire, true)) {
-                    VerifiableInputStream stream = (VerifiableInputStream) plaintext.body();
-                    if (result.isDone()) {
-                        throw new CancellationException();
-                    }
-                    Object instance = supplier.get();
-                    if (!(instance instanceof WritableByteChannel)) {
-                        throw new IOException("The GCM download sink must supply a WritableByteChannel");
-                    }
-                    WritableByteChannel channel = (WritableByteChannel) instance;
-                    try (AutoCloseable owned = autoRelease ? new AutoCloseable() {
-                        private boolean released;
-
-                        @Override
-                        public synchronized void close() throws IOException {
-                            if (!released) {
-                                released = true;
-                                channel.close();
-                            }
-                        }
-                    } : null) {
-                        if (!cancellation.trackSink(owned)) {
-                            throw new CancellationException();
-                        }
-                        byte[] bytes = new byte[8192];
-                        while (!result.isDone()) {
-                            int read = stream.read(bytes);
-                            if (read < 0) {
-                                return new GcmDownloadResult(plaintext.contentLength(), stream);
-                            }
-                            ByteBuffer chunk = ByteBuffer.wrap(bytes, 0, read);
-                            while (chunk.hasRemaining()) {
-                                if (result.isDone()) {
-                                    throw new CancellationException();
-                                }
-                                if (channel.write(chunk) <= 0) {
-                                    throw new IOException("The GCM download sink must make progress on writes");
-                                }
-                            }
-                        }
-                        throw new CancellationException();
-                    }
-                }
-            });
-        });
-    }
-
-    private static final class GcmDownloadFuture<T extends AutoCloseable> extends CompletableFuture<T> {
-        private static final CancellationException CANCEL_REQUESTED = new CancellationException();
-        private final CompletableFuture<T> state = new CompletableFuture<>();
-        private volatile GcmDownloadCancellation cancellation = new GcmDownloadCancellation();
-
-        GcmDownloadFuture() {
-            state.whenComplete((value, failure) -> {
-                if (failure == CANCEL_REQUESTED) {
-                    return;
-                }
-                cancellation = null;
-                if (failure != null) {
-                    super.completeExceptionally(failure);
-                } else if (!super.complete(value)) {
-                    closeQuietly(value);
-                }
-            });
-        }
-
-        private boolean stopTransfer() {
-            if (isDone() || !state.completeExceptionally(CANCEL_REQUESTED)) {
-                return false;
-            }
-            // Stop reception and transfer before notifying callers, without waiting on user sink close.
-            try {
-                cancellation.cancel();
-            } finally {
-                cancellation = null;
-            }
-            return true;
-        }
-
-        @Override
-        public boolean cancel(boolean mayInterruptIfRunning) {
-            return stopTransfer() ? super.cancel(mayInterruptIfRunning) : isCancelled();
-        }
-
-        @Override
-        public boolean complete(T value) {
-            return stopTransfer() && super.complete(value);
-        }
-
-        @Override
-        public boolean completeExceptionally(Throwable failure) {
-            Objects.requireNonNull(failure, "failure");
-            return stopTransfer() && super.completeExceptionally(failure);
-        }
-
-        @Override
-        public void obtrudeValue(T value) {
-            stopTransfer();
-            super.obtrudeValue(value);
-        }
-
-        @Override
-        public void obtrudeException(Throwable failure) {
-            Objects.requireNonNull(failure, "failure");
-            stopTransfer();
-            super.obtrudeException(failure);
-        }
-
-        // These methods override Java 9+ APIs while retaining Java 8 source compatibility.
-        public CompletableFuture<T> completeAsync(Supplier<? extends T> supplier) {
-            return completeAsync(supplier, task -> CompletableFuture.runAsync(task));
-        }
-
-        public CompletableFuture<T> completeAsync(Supplier<? extends T> supplier, Executor executor) {
-            Objects.requireNonNull(supplier, "supplier");
-            Objects.requireNonNull(executor, "executor").execute(() -> {
-                if (!state.isDone() && !isDone()) {
-                    try {
-                        complete(supplier.get());
-                    } catch (Throwable failure) {
-                        completeExceptionally(failure);
-                    }
-                }
-            });
-            return this;
-        }
-    }
-
-    private static final class GcmDownloadCancellation {
-        private final CompletableFuture<Void> network = new CompletableFuture<>();
-        private GcmDownloadStorage storage;
-        private boolean interruptWorker;
-        private volatile FutureTask<Void> worker;
-        private volatile AutoCloseable sink;
-        private volatile boolean cancelled;
-
-        synchronized GcmDownloadStorage createStorage(long limit, boolean spool) throws IOException {
-            if (cancelled) {
-                return null;
-            }
-            storage = new GcmDownloadStorage(limit, spool);
-            return storage;
-        }
-
-        void trackWorker(FutureTask<Void> task, boolean interrupt) {
-            interruptWorker = interrupt;
-            worker = task;
-            if (cancelled) {
-                task.cancel(interrupt);
-            }
-        }
-
-        synchronized boolean trackSink(AutoCloseable owned) {
-            if (cancelled) {
-                // The worker closes a late SDK-owned sink in its try-with-resources block.
-                return false;
-            }
-            sink = owned;
-            return true;
-        }
-
-        void cancel() {
-            GcmDownloadStorage receiver;
-            AutoCloseable owned;
-            synchronized (this) {
-                cancelled = true;
-                receiver = storage;
-                owned = sink;
-            }
-            FutureTask<Void> task = worker;
-            if (task != null) {
-                if (interruptWorker) {
-                    // Interrupting a NIO write can run the channel's close hook on the interrupting thread.
-                    GCM_DOWNLOAD_CLEANUP.execute(() -> task.cancel(true));
-                } else {
-                    task.cancel(false);
-                }
-            }
-            if (owned != null) {
-                // Close independently: either the interrupt hook or the explicit close may block.
-                GCM_DOWNLOAD_CLEANUP.execute(() -> closeQuietly(owned));
-            }
-            network.complete(null);
-            closeQuietly(receiver);
-        }
-    }
-
-    @FunctionalInterface
-    private interface GcmDownloadProcessor<T> {
-        T process(GetObjectResult wire, GcmDownloadCancellation cancellation) throws Exception;
-    }
-
-    private <T extends AutoCloseable> void receiveGcmAsync(GetObjectRequest request, OperationOptions options,
-            boolean spool, boolean interruptWorker, GcmDownloadFuture<T> download, GcmDownloadProcessor<T> processor) {
-        validateGcmGet(request, false);
-        CompletableFuture<T> result = download.state;
-        GcmDownloadCancellation cancellation = download.cancellation;
-        if (cancellation == null || result.isDone()) {
-            return;
-        }
-        GcmDownloadStorage storage;
-        try {
-            long limit = spool ? (1L << 36) - 16 : Math.min(bufferSize, Integer.MAX_VALUE - 8L);
-            storage = cancellation.createStorage(limit, spool);
-        } catch (IOException failure) {
-            result.completeExceptionally(failure);
-            return;
-        }
-        if (storage == null || result.isDone()) {
-            closeQuietly(storage);
-            return;
-        }
-        try {
-            Objects.requireNonNull(request.bucket(), "request.bucket is required");
-            Objects.requireNonNull(request.key(), "request.key is required");
-            GetObjectRequest receive = request.toBuilder().dataConsumerSupplier(storage).build();
-            OperationInput input = SerdeObjectBasic.fromGetObject(receive);
-            input.opMetadata().put(AttributeKey.ASYNC_REQUEST_CANCEL, cancellation.network);
-            input.opMetadata().put(ExecuteContext.REQUIRE_ASYNC_RESPONSE_CONSUMER, Boolean.TRUE);
-            asyncClient.invokeOperationAsync(input, singleAttempt(options))
-                    .thenApply(SerdeObjectBasic::toGetObject)
-                    .whenComplete((raw, failure) -> {
-                        if (failure != null) {
-                            failGcmReception(storage, result, failure);
-                            return;
-                        }
-                        try {
-                            raw.close();
-                            FutureTask<Void> worker = new FutureTask<>(() -> {
-                                T value = null;
-                                try (GcmDownloadStorage receiver = storage) {
-                                    if (result.isDone()) {
-                                        return null;
-                                    }
-                                    Long declared = contentLength(raw.headers());
-                                    if (declared == null || declared < 0) {
-                                        throw new IOException("GCM GetObject requires a valid Content-Length");
-                                    }
-                                    InputStream ciphertext = receiver.open(declared);
-                                    value = processor.process(raw.toBuilder().innerBody(ciphertext).build(), cancellation);
-                                } catch (Throwable error) {
-                                    closeQuietly(value);
-                                    result.completeExceptionally(error);
-                                    return null;
-                                }
-                                if (!result.complete(value)) {
-                                    closeQuietly(value);
-                                }
-                                return null;
-                            });
-                            cancellation.trackWorker(worker, interruptWorker);
-                            if (!worker.isCancelled()) {
-                                cryptoExecutor.execute(worker);
-                            }
-                        } catch (Exception error) {
-                            failGcmReception(storage, result, error);
-                        }
-                    });
-        } catch (RuntimeException | Error failure) {
-            failGcmReception(storage, result, failure);
-        }
-    }
-
-    private static void failGcmReception(GcmDownloadStorage storage, CompletableFuture<?> result, Throwable failure) {
-        try {
-            storage.close();
-        } catch (IOException cleanup) {
-            failure.addSuppressed(cleanup);
-        }
-        result.completeExceptionally(failure);
-    }
-
-    /** Starts a sequential AES-GCM multipart upload on this client. */
-    public CompletableFuture<InitiateMultipartUploadResult> initiateMultipartUploadAsync(InitiateMultipartUploadRequest request) {
-        return initiateMultipartUploadAsync(request, OperationOptions.defaults());
-    }
-
-    public CompletableFuture<InitiateMultipartUploadResult> initiateMultipartUploadAsync(
-            InitiateMultipartUploadRequest request, OperationOptions options) {
-        return startAsync(result -> {
-            GcmInitiate prepared = prepareGcmInitiate(request);
-            if (result.isDone()) {
-                prepared.upload.invalidate();
-                return;
-            }
-            asyncClient.initiateMultipartUploadAsync(prepared.request, singleAttempt(options))
-                    .whenComplete((raw, failure) -> {
-                        if (failure != null) {
-                            prepared.upload.invalidate();
-                            result.completeExceptionally(failure);
-                            return;
-                        }
-                        try {
-                            if (result.isDone() || !result.complete(registerGcmUpload(raw, prepared.upload))) {
-                                discardAsyncInitiate(raw, prepared.upload);
-                            }
-                        } catch (Throwable error) {
-                            if (result.isCancelled()) {
-                                discardAsyncInitiate(raw, prepared.upload);
-                            }
-                            result.completeExceptionally(error);
-                        }
-                    });
-        });
-    }
-
-    /** Uploads the next part. Wait for a successful result before submitting the following part. */
-    public CompletableFuture<UploadPartResult> uploadPartAsync(InitiateMultipartUploadResult.CSEContext context,
-                                                             UploadPartRequest request) {
-        return uploadPartAsync(context, request, OperationOptions.defaults());
-    }
-
-    public CompletableFuture<UploadPartResult> uploadPartAsync(InitiateMultipartUploadResult.CSEContext context,
-                                                             UploadPartRequest request, OperationOptions options) {
-        return startAsync(result -> {
-            GcmUpload upload = validateGcmPart(context, request);
-            long length = gcmInputLength(request.body(), request.headers());
-            CryptoCipher cipher = upload.beginPart(request.partNumber(), length);
-            try {
-                GcmBody<UploadPartRequest> body = prepareGcmPart(request, upload, cipher, length);
-                sendGcmBody(result, body.stream, () -> asyncClient.uploadPartAsync(body.request, singleAttempt(options)),
-                        value -> upload.finishPart(value.eTag()), upload::invalidate);
-            } catch (Throwable error) {
-                upload.invalidate();
-                throw error;
-            }
-        });
-    }
-
-    /** Completes an AES-GCM multipart upload using the successful part receipts. */
-    public CompletableFuture<CompleteMultipartUploadResult> completeMultipartUploadAsync(CompleteMultipartUploadRequest request) {
-        return completeMultipartUploadAsync(request, OperationOptions.defaults());
-    }
-
-    public CompletableFuture<CompleteMultipartUploadResult> completeMultipartUploadAsync(
-            CompleteMultipartUploadRequest request, OperationOptions options) {
-        return startAsync(result -> {
-            validateGcmComplete(request);
-            GcmUpload upload = findGcmUpload(request.uploadId(), request.bucket(), request.key());
-            CompleteMultipartUploadRequest checked = prepareGcmComplete(request, upload);
-            sendTerminal(result, () -> asyncClient.completeMultipartUploadAsync(checked, singleAttempt(options)),
-                    () -> removeGcmUpload(request.uploadId(), upload));
-        });
-    }
-
-    /** Aborts an upload and discards any local encryption state. */
-    public CompletableFuture<AbortMultipartUploadResult> abortMultipartUploadAsync(AbortMultipartUploadRequest request) {
-        return abortMultipartUploadAsync(request, OperationOptions.defaults());
-    }
-
-    public CompletableFuture<AbortMultipartUploadResult> abortMultipartUploadAsync(
-            AbortMultipartUploadRequest request, OperationOptions options) {
-        return startAsync(result -> {
-            GcmUpload upload = request.uploadId() == null ? null : gcmUploads.get(request.uploadId());
-            if (upload != null) {
-                upload.requireObject(request.bucket(), request.key());
-                upload.beginAbort();
-            }
-            sendTerminal(result, () -> asyncClient.abortMultipartUploadAsync(request, options),
-                    () -> removeGcmUpload(request.uploadId(), upload));
-        });
-    }
-
-    private <T> CompletableFuture<T> startAsync(Consumer<CompletableFuture<T>> start) {
-        CompletableFuture<T> result = new CompletableFuture<>();
-        return startAsync(result, result, start);
-    }
-
-    private <T> CompletableFuture<T> startAsync(CompletableFuture<T> exposed, CompletableFuture<T> result,
-                                                Consumer<CompletableFuture<T>> start) {
-        unwrapAsync();
-        synchronized (gcmUploads) {
-            if (closed) {
-                result.completeExceptionally(new IllegalStateException("Encryption client is closed"));
-                return exposed;
-            }
-            pending.add(exposed);
-        }
-        exposed.whenComplete((value, error) -> pending.remove(exposed));
-        try {
-            cryptoExecutor.execute(() -> {
-                if (!result.isDone()) {
-                    try {
-                        start.accept(result);
-                    } catch (Throwable failure) {
-                        result.completeExceptionally(failure);
-                    }
-                }
-            });
-        } catch (RejectedExecutionException failure) {
-            result.completeExceptionally(failure);
-        }
-        return exposed;
-    }
-
-    private static void onCancel(CompletableFuture<?> result, Runnable cleanup) {
-        result.whenComplete((value, error) -> {
-            if (result.isCancelled()) {
-                cleanup.run();
-            }
-        });
-    }
-
-    private static <T> void sendGcmBody(CompletableFuture<T> result, GcmContentCipher.UploadStream stream,
-                                       Supplier<CompletableFuture<T>> send, Consumer<T> confirm, Runnable invalidate) {
-        onCancel(result, () -> {
-            invalidate.run();
-            closeQuietly(stream);
-        });
-        if (result.isDone()) {
-            return;
-        }
-        try {
-            CompletableFuture<T> request = send.get();
-            onCancel(result, () -> request.cancel(true));
-            request.whenComplete((value, error) -> {
-                Throwable failure = error;
-                try (GcmContentCipher.UploadStream body = stream) {
-                    if (failure == null && !result.isDone()) {
-                        body.requireFullyConsumed();
-                    }
-                } catch (Throwable closeFailure) {
-                    if (failure == null) {
-                        failure = closeFailure;
-                    } else if (failure != closeFailure) {
-                        failure.addSuppressed(closeFailure);
-                    }
-                }
-                if (failure == null && !result.isDone()) {
-                    try {
-                        confirm.accept(value);
-                        if (result.complete(value)) {
-                            return;
-                        }
-                    } catch (Throwable confirmationFailure) {
-                        failure = confirmationFailure;
-                    }
-                }
-                invalidate.run();
-                if (failure != null) {
-                    result.completeExceptionally(failure);
-                }
-            });
-        } catch (Throwable failure) {
-            invalidate.run();
-            closeQuietly(stream);
-            result.completeExceptionally(failure);
-        }
-    }
-
-    private static <T> void sendTerminal(CompletableFuture<T> result, Supplier<CompletableFuture<T>> send, Runnable cleanup) {
-        onCancel(result, cleanup);
-        if (result.isDone()) {
-            return;
-        }
-        try {
-            send.get().whenComplete((value, failure) -> {
-                cleanup.run();
-                if (failure == null) {
-                    result.complete(value);
-                } else {
-                    result.completeExceptionally(failure);
-                }
-            });
-        } catch (Throwable failure) {
-            cleanup.run();
-            result.completeExceptionally(failure);
-        }
-    }
-
-    private void discardAsyncInitiate(InitiateMultipartUploadResult result, GcmUpload upload) {
-        String uploadId = gcmUploadId(result);
-        removeGcmUpload(uploadId, upload);
-        if (uploadId != null && !uploadId.isEmpty() && !closed) {
-            try {
-                asyncClient.abortMultipartUploadAsync(AbortMultipartUploadRequest.newBuilder()
-                        .bucket(upload.bucket).key(upload.key).uploadId(uploadId).build());
-            } catch (RuntimeException ignored) {
-                // Best effort: the server session may need to be cleaned up by the caller's lifecycle rules.
-            }
-        }
     }
 
     private static void closeQuietly(AutoCloseable resource) {

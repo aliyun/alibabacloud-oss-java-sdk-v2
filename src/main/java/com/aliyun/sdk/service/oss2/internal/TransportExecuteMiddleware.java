@@ -12,10 +12,6 @@ import java.util.concurrent.CompletableFuture;
  * Middleware that handles actual network transport using an HTTP client
  */
 public class TransportExecuteMiddleware implements ExecuteMiddleware {
-    /** Marks async transports that deliver successful response bodies to the consumer supplier without buffering the entire body. */
-    public interface AsyncResponseConsumerTransport extends HttpClient {
-    }
-
     /**
      * The HTTP client used for making network requests
      */
@@ -94,9 +90,6 @@ public class TransportExecuteMiddleware implements ExecuteMiddleware {
 
     private static RequestContext toRequestContextAsync(ExecuteContext context) {
         RequestContext ctx = toRequestContext(context);
-        if (context.asyncRequestCancel != null) {
-            ctx.put(RequestContext.Key.ASYNC_REQUEST_CANCEL, context.asyncRequestCancel);
-        }
         if (context.requestBodyObserver != null && !context.requestBodyObserver.isEmpty()) {
             List<ObservableByteChannel>  channels = new ArrayList<>();
             for (StreamObserver observer : context.requestBodyObserver) {
@@ -131,12 +124,6 @@ public class TransportExecuteMiddleware implements ExecuteMiddleware {
      */
     @Override
     public CompletableFuture<ResponseMessage> executeAsync(RequestMessage request, ExecuteContext context) {
-        if (context.requireAsyncResponseConsumer && !(httpClient instanceof AsyncResponseConsumerTransport)) {
-            CompletableFuture<ResponseMessage> failure = new CompletableFuture<>();
-            failure.completeExceptionally(new UnsupportedOperationException(
-                    "Async download requires transport support for the response consumer supplier"));
-            return failure;
-        }
         return httpClient.sendAsync(request, toRequestContextAsync(context))
                 .thenApplyAsync(TransportExecuteMiddleware::processResponse);
     }
